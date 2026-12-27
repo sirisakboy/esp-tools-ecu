@@ -73,4 +73,17 @@ markdown
 ## 3. เทคนิคการปรับแต่ง Prompt เพิ่มเติม
 หากต้องการเปลี่ยนรุ่นรถหรือเพิ่มฟังก์ชัน ให้เติมข้อความต่อท้าย Prompt 3 ดังนี้:
 * **เปลี่ยนโปรโตคอลรถ:** *"ปรับชุดคำสั่ง Hex Wake-up และตารางอ่านค่าเซ็นเซอร์ให้รองรับกล่อง [ระบุยี่ห้อ/รุ่น เช่น Honda Keihin K-Line / Yamaha]"*
-* **จำกัดขนาดไฟล์แฟลช:** *"บังคับตรวจสอบขนาดไฟล์ `.bin` ที่อัปโหลดให้รับเฉพาะขนาด [32KB / 64KB] เท่านั้น หากขนาดไม่ตรงให้ปฏิเสธการแฟลชทันที"*
+
+
+
+
+ตารางโครงสร้าง Offset & Checksum ของกล่อง Honda ตามขนาดไฟล์
+
+
+ขนาดไฟล์	ตระกูล MCU / กล่อง	ช่วงข้อมูลที่คำนวณ (Range)	ตำแหน่ง Checksum Offset (พบบ่อย)	รูปแบบการคำนวณ (Algorithm)
+32 KB / 48 KB	Keihin / Shindengen (R8C / H8)	0x0000 – 0x7FFD (หรือ 0xBFFD)	2 Byte สุดท้าย (End - 2) หรือ 0x7FFE / 0xBFFE	16-bit Sum (Big/Little Endian) หรือ 0x0000 - Sum16
+56 KB	Honda ACG (125i / 150i)	0x0000 – 0xDFFB	4 Byte สุดท้าย (0xDFFC) หรือก่อนตาราง Boot	32-bit Word Sum (Sum32 == 0x00000000 หรือ 0xFFFFFFFF)
+64 KB	Keihin (Wave125i / MSX / CBR150)	0x0000 – 0xFFFD	2 Byte สุดท้าย (0xFFFE) หรือ 0xFFF8	16-bit Complement Sum (บวกทั้งไฟล์แล้วได้ 0x0000 หรือ 0xFFFF)
+96 KB / 128 KB	Keihin / Shindengen (SH705x / M32R)	0x0000 – 0x1FFFB	4 Byte สุดท้าย (0x1FFFC) หรือท้าย Block 0x7FFC	32-bit Complement Sum (บวกทุก 32-bit Word แล้วได้ 0x00000000)
+256 KB / 384 KB	Keihin BigBike / 250-650cc (M32R / SH2A)	แบ่งเป็น Multi-Block (เช่น 0x08000 – 0x3FFFB)	ท้ายแต่ละ Calibration Block (เช่น 0x3FFFC, 0x5FFFC)	32-bit Word Sum (ผลรวม 32-bit ของทั้ง Block = 0x00000000)
+
