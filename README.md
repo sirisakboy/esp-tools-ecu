@@ -1,7 +1,7 @@
 # 1) สร้างโฟลเดอร์ + .zip (สุ่มรหัสให้อัตโนมัติ)
 python build_motorboy_ecu.py
 
-# 2) บิลด์ firmware + LittleFS + APK
+# 2) บิลด์ firmware + LittleFS + APK (ใช้เทคนิค CI/CD Run แทน) 
 python build_motorboy_ecu.py --build
 
 # 3) แฟลชลง ESP8266 ทาง USB (firmware + LittleFS)
