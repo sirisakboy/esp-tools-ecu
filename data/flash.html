@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0A0A12">
+<title>Flash Tool — MotorBoy Central V4.1</title>
+<link rel="stylesheet" href="/central.css">
+<link rel="stylesheet" href="/skin-garage.css">
+</head>
+<body class="skin-garage">
+  <!-- CENTRAL HEADER -->
+  <header class="mb-header">
+    <a href="/index.html" class="mb-brand">
+      <span class="mb-brand-badge">V4.1</span>
+      <span class="mb-brand-name">MotorBoy</span>
+    </a>
+    <div class="mb-status-pill" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')">
+      <span class="mb-dot" id="wsDot"></span>
+      <span id="wsText">OFFLINE</span>
+    </div>
+  </header>
+
+  <!-- UNIVERSAL GUARD: ONE-LINE ENDING BANNER (AUTO-HIDE 3000ms) -->
+  <div class="mb-ending-banner" id="mbEndingBanner">
+    <span class="mb-brand-badge" id="mbEndingBadge">INFO</span>
+    <span class="mb-caption" id="mbEndingText" style="color:var(--mb-text);font-weight:600;">พร้อมทำงาน</span>
+  </div>
+
+  <!-- MAIN VIEWPORT -->
+  <main class="mb-main">
+    <div class="mb-card">
+      <div style="font-weight:800; font-size:18px; margin-bottom:8px;">1. ดูดไฟล์ต้นฉบับ (Read Flash)</div>
+      <select id="readSize" class="skin-select">
+        <option value="32">32 KB — Wave110i / Dream Gen1</option>
+        <option value="48">48 KB — Wave110i / MSX125 / Zoomer-X</option>
+        <option value="56">56 KB — Click125i / PCX125-150 ACG</option>
+        <option value="64" selected>64 KB — Wave125i / MSX SF / CBR150R</option>
+        <option value="96">96 KB — PCX150 / Click150i</option>
+        <option value="128">128 KB — New Wave110i LED / PCX160 / Click160</option>
+        <option value="256">256 KB — CBR250RR / CBR300R / Forza 350</option>
+        <option value="384">384 KB — Honda 500cc - 650cc BigBike</option>
+      </select>
+      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('READ_FLASH:' + document.getElementById('readSize').value)">
+        ดูดไฟล์จากกล่อง (.BIN)
+      </button>
+    </div>
+
+    <div class="mb-card">
+      <div style="font-weight:800; font-size:18px; margin-bottom:8px;">2. แฟลชไฟล์ & ซ่อม Checksum</div>
+      <div class="skin-dropzone"><input type="file" id="binFile" accept=".bin" style="width:100%; color:var(--mb-text); font-size:14px;"></div>
+      <button class="mb-btn mb-btn-ghost" onclick="uploadAndCheck()">อัปโหลด & ตรวจเช็ก/ซ่อม Checksum</button>
+      <button class="mb-btn mb-btn-violet" data-never-block="true" onclick="if(confirm('คำเตือน: ห้ามปิดสวิตช์กุญแจระหว่างแฟลช! ยืนยันเริ่ม?')) MOTORBOY.PROJECT.GARAGE.sendCmd('START_FLASH')">
+        บันทึกงานแฟลชลงกล่อง ECU (Write)
+      </button>
+
+      <div id="csReport" style="display:none; background:rgba(6,6,12,0.75); border-left:3px solid var(--mb-violet); border-radius:10px; padding:12px; font-size:13px; margin-top:12px;">
+        <div><strong>รุ่นไฟล์:</strong> <span id="cs-family" style="color:var(--mb-cyan);">-</span></div>
+        <div><strong>Algorithm:</strong> <span id="cs-algo">-</span></div>
+        <div><strong>Offset:</strong> <span id="cs-offset">-</span></div>
+        <div><strong>สถานะ:</strong> <span id="cs-status">-</span></div>
+      </div>
+
+      <div id="progWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;">
+        <div id="progBar" style="height:100%; width:0%; background:var(--mb-cyan); transition:width 0.2s;"></div>
+      </div>
+    </div>
+    <div class="skin-terminal" id="logBox">[MotorBoy Central V4.1] Garage Skin Ready...</div>
+  </main>
+
+  <!-- UNIVERSAL GUARD: 48px MINIMIZED ASSISTANT BUBBLE -->
+  <button type="button" class="mb-guard-bubble" id="mbGuardBubble" title="สลับโหมดทำงานเงียบ (Quiet Mode)">MB</button>
+
+  <!-- CENTRAL 5-TAB NAVIGATION -->
+  <div class="mb-nav-wrap">
+    <nav class="mb-nav">
+      <a href="/index.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12 4a9 9 0 0 0-9 9c0 2.8 1.3 5.3 3.3 7l1.4-1.4A7 7 0 1 1 19 13c0 1.9-.8 3.7-2 4.9l1.4 1.4A8.96 8.96 0 0 0 21 13a9 9 0 0 0-9-9zm0 6a3 3 0 0 0-3 3c0 1.3.8 2.4 2 2.8V20h2v-4.2c1.2-.4 2-1.5 2-2.8a3 3 0 0 0-3-3z"/></svg>
+        <span>ค่าสด</span>
+      </a>
+      <a href="/health.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
+        <span>เช็คสุขภาพ</span>
+      </a>
+      <a href="/dtc.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>
+        <span>โค้ด DTC</span>
+      </a>
+      <a href="/flash.html" class="mb-nav-item active">
+        <svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+        <span>แฟลชไฟล์</span>
+      </a>
+      <a href="/recovery.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>
+        <span>กู้ชีพกล่อง</span>
+      </a>
+    </nav>
+  </div>
+
+  <script src="/adapter.js"></script>
+  <script>
+async function uploadAndCheck() {
+      const f = document.getElementById('binFile');
+      if (!f.files.length) return MOTORBOY.PROJECT.GARAGE.showEnding('BEAR_DOWN', 'กรุณาเลือกไฟล์ .bin ก่อนอัปโหลด');
+      const fd = new FormData();
+      fd.append('file', f.files[0]);
+      MOTORBOY.PROJECT.GARAGE.log('[UPLOAD] กำลังส่งไฟล์เข้า ESP8266...');
+      const res = await fetch('/upload', { method: 'POST', body: fd });
+      if (res.ok) MOTORBOY.PROJECT.GARAGE.sendCmd('CHECK_BIN');
+    }
+    window.onECUData = function(d) {
+      if (d.type === 'checksum') {
+        document.getElementById('csReport').style.display = 'block';
+        document.getElementById('cs-family').innerText = d.family;
+        document.getElementById('cs-algo').innerText = d.algo;
+        document.getElementById('cs-offset').innerText = d.offset;
+        document.getElementById('cs-status').innerHTML = d.status;
+      } else if (d.type === 'progress') {
+        document.getElementById('progWrap').style.display = 'block';
+        document.getElementById('progBar').style.width = d.val + '%';
+      } else if (d.type === 'download') {
+        window.location.href = d.url;
+      }
+    };
+  </script>
+</body>
+</html>

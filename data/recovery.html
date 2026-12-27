@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0A0A12">
+<title>Recovery Mode — MotorBoy Central V4.1</title>
+<link rel="stylesheet" href="/central.css">
+<link rel="stylesheet" href="/skin-garage.css">
+</head>
+<body class="skin-garage">
+  <!-- CENTRAL HEADER -->
+  <header class="mb-header">
+    <a href="/index.html" class="mb-brand">
+      <span class="mb-brand-badge">V4.1</span>
+      <span class="mb-brand-name">MotorBoy</span>
+    </a>
+    <div class="mb-status-pill" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')">
+      <span class="mb-dot" id="wsDot"></span>
+      <span id="wsText">OFFLINE</span>
+    </div>
+  </header>
+
+  <!-- UNIVERSAL GUARD: ONE-LINE ENDING BANNER (AUTO-HIDE 3000ms) -->
+  <div class="mb-ending-banner" id="mbEndingBanner">
+    <span class="mb-brand-badge" id="mbEndingBadge">INFO</span>
+    <span class="mb-caption" id="mbEndingText" style="color:var(--mb-text);font-weight:600;">พร้อมทำงาน</span>
+  </div>
+
+  <!-- MAIN VIEWPORT -->
+  <main class="mb-main">
+    <div class="mb-card" style="border-color: rgba(255, 140, 0, 0.35);">
+      <div style="font-weight:800; font-size:18px; color:var(--mb-project-accent-1); margin-bottom:4px;">โหมดกู้ชีพกล่อง (ECU Recovery)</div>
+      <div class="mb-caption" style="margin-bottom:12px;">กู้คืนกล่องที่แฟลชสะดุด ไฟตก หรือเข้าโหมดปกติไม่ได้</div>
+
+      <div class="mb-bento" style="margin-bottom:8px;">
+        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;">
+          <div class="mb-caption">BOOTLOADER</div>
+          <div style="font-weight:700; font-size:14px; color:var(--mb-cyan);" id="rec-boot-state">READY / IDLE</div>
+        </div>
+        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;">
+          <div class="mb-caption">BACKUP FILE</div>
+          <div style="font-weight:700; font-size:14px;">/backup_orig.bin</div>
+        </div>
+      </div>
+
+      <button class="mb-btn mb-btn-violet" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('FORCE_BOOT')">
+        1. บังคับปลุกเข้าโหมด Bootloader
+      </button>
+      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="if(confirm('ยืนยันกู้คืนไฟล์ต้นฉบับ (/backup_orig.bin) กลับลงกล่อง?')) MOTORBOY.PROJECT.GARAGE.sendCmd('RESTORE_BACKUP')">
+        2. กู้คืนไฟล์สำรองเดิมอัตโนมัติ
+      </button>
+      <button class="mb-btn skin-btn-warn" data-never-block="true" onclick="if(confirm('เริ่มเขียนกู้ชีพความเร็วต่ำ (Safe-Speed 64-Byte)? ห้ามตัดไฟเลี้ยง!')) MOTORBOY.PROJECT.GARAGE.sendCmd('RECOVERY_FLASH')">
+        3. เขียนกู้ชีพ Safe-Speed (64-Byte Block)
+      </button>
+
+      <div id="recProgWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;">
+        <div id="recProgBar" style="height:100%; width:0%; background:var(--mb-project-accent-1); transition:width 0.2s;"></div>
+      </div>
+    </div>
+    <div class="skin-terminal" id="logBox">[MotorBoy Central V4.1] Garage Skin Ready...</div>
+  </main>
+
+  <!-- UNIVERSAL GUARD: 48px MINIMIZED ASSISTANT BUBBLE -->
+  <button type="button" class="mb-guard-bubble" id="mbGuardBubble" title="สลับโหมดทำงานเงียบ (Quiet Mode)">MB</button>
+
+  <!-- CENTRAL 5-TAB NAVIGATION -->
+  <div class="mb-nav-wrap">
+    <nav class="mb-nav">
+      <a href="/index.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12 4a9 9 0 0 0-9 9c0 2.8 1.3 5.3 3.3 7l1.4-1.4A7 7 0 1 1 19 13c0 1.9-.8 3.7-2 4.9l1.4 1.4A8.96 8.96 0 0 0 21 13a9 9 0 0 0-9-9zm0 6a3 3 0 0 0-3 3c0 1.3.8 2.4 2 2.8V20h2v-4.2c1.2-.4 2-1.5 2-2.8a3 3 0 0 0-3-3z"/></svg>
+        <span>ค่าสด</span>
+      </a>
+      <a href="/health.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
+        <span>เช็คสุขภาพ</span>
+      </a>
+      <a href="/dtc.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>
+        <span>โค้ด DTC</span>
+      </a>
+      <a href="/flash.html" class="mb-nav-item">
+        <svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+        <span>แฟลชไฟล์</span>
+      </a>
+      <a href="/recovery.html" class="mb-nav-item active">
+        <svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>
+        <span>กู้ชีพกล่อง</span>
+      </a>
+    </nav>
+  </div>
+
+  <script src="/adapter.js"></script>
+  <script>
+window.onECUData = function(d) {
+      if (d.type === 'recovery_state') {
+        document.getElementById('rec-boot-state').innerText = d.bootState;
+      } else if (d.type === 'progress') {
+        document.getElementById('recProgWrap').style.display = 'block';
+        document.getElementById('recProgBar').style.width = d.val + '%';
+      }
+    };
+  </script>
+</body>
+</html>
