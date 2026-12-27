@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0A0A12">
+<title>MotorBoy ECU Garage</title>
+<link rel="stylesheet" href="central.css">
+<link rel="stylesheet" href="skin-garage.css">
+</head>
+<body>
+<div id="motorboy">
+
+  <header class="mb-head">
+    <div>
+      <span class="mb-brand-tag">MOTORBOY</span>
+      <div class="mb-sub" style="margin-top:8px">ECU Garage · V4.1</div>
+    </div>
+    <div class="mb-small mb-mono" id="ecu-id">—</div>
+  </header>
+
+  <section id="lock" class="mb-card mb-lock" hidden>
+    <h2 class="mb-h1">เปิดผ่านแอป MotorBoy เท่านั้น</h2>
+    <p>หน้านี้ถูกล็อกสำหรับแอปช่างโดยเฉพาะ</p>
+  </section>
+
+  <main id="app">
+    <section class="mb-card">
+      <div class="mb-hero"><h1 class="mb-display mb-mono" id="rpm">—</h1><span class="mb-unit">rpm</span></div>
+      <div class="mb-pulse" id="pulse" data-health="silent">
+        <canvas id="pulse-canvas" aria-label="K-Line heartbeat"></canvas>
+        <div class="mb-pulse-meta"><span>K-Line</span><b id="pulse-text">กล่องเงียบ</b></div>
+      </div>
+    </section>
+
+    <section class="mb-card">
+      <div class="mb-grid">
+        <div class="mb-tile is-stale" id="t-tps"><div class="k">TPS</div><div><span class="v">—</span><span class="u">%</span></div></div>
+        <div class="mb-tile is-stale" id="t-bat"><div class="k">BAT</div><div><span class="v">—</span><span class="u">V</span></div></div>
+        <div class="mb-tile is-stale" id="t-ect"><div class="k">ECT</div><div><span class="v">—</span><span class="u">°C</span></div></div>
+        <div class="mb-tile is-stale" id="t-o2"><div class="k">O2</div><div><span class="v">—</span><span class="u">V</span></div></div>
+        <div class="mb-tile is-stale" id="t-ign"><div class="k">IGN</div><div><span class="v">—</span><span class="u">°</span></div></div>
+        <div class="mb-tile is-stale" id="t-inj"><div class="k">INJ</div><div><span class="v">—</span><span class="u">ms</span></div></div>
+      </div>
+    </section>
+
+    <section class="mb-card">
+      <h2 class="mb-h1">งานแฟลช</h2>
+      <div class="mb-steps">
+        <div class="mb-step" id="s1"><div class="n">1</div><div>
+          <h3>เชื่อมต่อ ECU</h3>
+          <div class="mb-row"><button class="mb-btn mb-btn--primary" id="btn-connect" data-never-block>เชื่อมต่อกล่อง</button></div>
+        </div></div>
+
+        <div class="mb-step" id="s2"><div class="n">2</div><div>
+          <h3>ดูดไฟล์ Flash (สำรอง)</h3>
+          <div class="mb-row">
+            <button class="mb-btn" id="btn-dump" data-never-block>ดูดไฟล์ .BIN</button>
+            <button class="mb-btn mb-btn--ghost" id="btn-save-dump" data-never-block disabled>บันทึกไฟล์</button>
+          </div>
+        </div></div>
+
+        <div class="mb-step" id="s3"><div class="n">3</div><div>
+          <h3>เลือกไฟล์ที่จะแฟลช</h3>
+          <div class="mb-row"><button class="mb-btn" id="btn-pick" data-never-block>เลือกไฟล์ .BIN</button></div>
+          <input type="file" id="file-input" accept=".bin,.BIN,application/octet-stream" hidden>
+          <div class="mb-note" id="file-note">ยังไม่ได้เลือกไฟล์ (รองรับ 32–384 KB)</div>
+        </div></div>
+
+        <div class="mb-step" id="s4"><div class="n">4</div><div>
+          <h3>ตรวจเช็ก / ซ่อม Checksum</h3>
+          <div class="mb-row"><button class="mb-btn mb-btn--cyan" id="btn-checksum" data-never-block disabled>ตรวจเช็ก/ซ่อม Checksum</button></div>
+          <div class="mb-note" id="sum-note"></div>
+        </div></div>
+
+        <div class="mb-step" id="s5"><div class="n">5</div><div>
+          <h3>แฟลชลงกล่อง</h3>
+          <div class="mb-row"><button class="mb-btn mb-btn--primary mb-hold" id="btn-flash" data-never-block disabled>กดค้างเพื่อแฟลชลงกล่อง</button></div>
+          <div class="mb-note" id="flash-note"></div>
+        </div></div>
+      </div>
+
+      <div class="mb-job" id="job">
+        <div class="mb-progress" id="mb-barwrap"><i id="mb-bar"></i><span class="ticks"><s></s><s></s><s></s></span></div>
+        <div class="meta"><span id="job-msg">—</span><b class="mb-mono" id="job-pct">0%</b></div>
+        <div class="marks" id="mb-marks"><span></span><span></span><span></span><span></span></div>
+        <div class="mb-row"><button class="mb-btn mb-btn--ghost" id="btn-abort" data-never-block>ยกเลิก</button></div>
+      </div>
+
+      <details class="mb-fold" style="margin-top:16px">
+        <summary>โหมดกู้ชีพกล่อง &amp; ไฟล์สำรอง</summary>
+        <div class="mb-note" id="rec-note">Recovery เขียน /backup_orig.bin กลับด้วยบล็อก 64 ไบต์ (Safe-Speed)</div>
+        <div class="mb-row">
+          <button class="mb-btn mb-hold" id="btn-recovery" data-never-block disabled>กดค้างเพื่อกู้ชีพกล่อง</button>
+          <button class="mb-btn mb-btn--ghost" id="btn-save-backup" data-never-block disabled>บันทึกไฟล์เดิม</button>
+          <button class="mb-btn mb-btn--ghost" id="btn-save-upload" data-never-block disabled>บันทึกไฟล์ที่ซ่อมแล้ว</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="mb-card">
+      <h2 class="mb-h1">รหัสข้อผิดพลาด</h2>
+      <div class="mb-row">
+        <button class="mb-btn" id="btn-dtc" data-never-block>อ่าน DTC</button>
+        <button class="mb-btn mb-btn--ghost" id="btn-dtc-clear" data-never-block>ลบ DTC</button>
+      </div>
+      <ul class="mb-dtc" id="dtc-list"></ul>
+    </section>
+
+    <section class="mb-card" id="ota-card" hidden>
+      <h2 class="mb-h1">อัปเดต OTA</h2>
+      <div class="mb-note" id="ota-note">ดาวน์โหลดไฟล์อัปเดตเมื่อมีเน็ต แล้วยิงลงกล่องแบบออฟไลน์</div>
+      <div class="mb-row">
+        <button class="mb-btn" id="btn-ota-check" data-never-block>ดาวน์โหลดอัปเดต (4G/5G)</button>
+        <button class="mb-btn mb-btn--cyan" id="btn-ota-push" data-never-block disabled>ยิง OTA ลงกล่อง</button>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="adapter.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

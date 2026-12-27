@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MotorBoy ECU</string>
+    <string name="connecting">กำลังเชื่อมต่อกล่อง…</string>
+    <string name="connected">เชื่อมต่อแล้ว</string>
+    <string name="failed">เชื่อมต่อไม่สำเร็จ</string>
+    <string name="retry">ลองใหม่</string>
+    <string name="need_permission">ต้องอนุญาตสิทธิ์ Wi-Fi/ตำแหน่ง เพื่อเชื่อมต่อกล่องอัตโนมัติ</string>
+</resources>

@@ -1,0 +1,86 @@
+package com.motorboy.ecu
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.MediaStore
+import android.webkit.JavascriptInterface
+import android.widget.Toast
+import java.io.File
+import java.io.OutputStream
+import kotlin.concurrent.thread
+
+/** JS <-> Kotlin bridge exposed to the ECU page as `window.MotorBoyNative`. */
+class NativeBridge(
+    private val ctx: Context,
+    private val ota: OtaManager,
+    private val runUi: (() -> Unit) -> Unit
+) {
+    private val vibrator: Vibrator? = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+
+    @JavascriptInterface
+    fun token(): String = BuildConfig.MB_TOKEN
+
+    @JavascriptInterface
+    fun appVersion(): String = BuildConfig.VERSION_NAME
+
+    /** Pattern in ms, comma separated (vibrate, pause, vibrate...) - same layout as navigator.vibrate. */
+    @JavascriptInterface
+    fun vibrate(csv: String) {
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        val p = csv.split(',').mapNotNull { it.trim().toLongOrNull()?.coerceIn(0, 400) }
+        if (p.isEmpty()) return
+        v.vibrate(VibrationEffect.createWaveform(longArrayOf(0L) + p, -1))
+    }
+
+    @JavascriptInterface
+    fun otaInfo(): String = ota.info().toString()
+
+    @JavascriptInterface
+    fun otaCheck() = ota.check()
+
+    @JavascriptInterface
+    fun otaPush() = ota.push()
+
+    /** Download a file from the ECU (with the secret header) into Downloads/MotorBoy. */
+    @JavascriptInterface
+    fun download(path: String, name: String) {
+        if (!path.startsWith("/api/download?f=")) return
+        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        thread(name = "mb-download") {
+            try {
+                val c = Ecu.open(path, 6000, 60_000)
+                if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val fileName = safe.removeSuffix(".bin") + "_" + stamp + ".bin"
+                val where = save(fileName) { out -> c.inputStream.use { it.copyTo(out) } }
+                c.disconnect()
+                runUi { Toast.makeText(ctx, "บันทึกแล้ว: $where", Toast.LENGTH_LONG).show() }
+            } catch (e: Exception) {
+                runUi { Toast.makeText(ctx, "บันทึกไฟล์ไม่สำเร็จ: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun save(fileName: String, writer: (OutputStream) -> Unit): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MotorBoy")
+            }
+            val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("สร้างไฟล์ไม่ได้")
+            ctx.contentResolver.openOutputStream(uri)!!.use(writer)
+            return "Download/MotorBoy/$fileName"
+        }
+        val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+        val f = File(dir, fileName)
+        f.outputStream().use(writer)
+        return f.absolutePath
+    }
+}

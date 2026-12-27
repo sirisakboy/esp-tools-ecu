@@ -1,0 +1,89 @@
+# MotorBoy ECU Ecosystem V@@VERSION@@
+
+แพ็กเกจเดียว 2 ส่วน:
+
+| โฟลเดอร์ | หน้าที่ |
+|---|---|
+| `ESP8266_Firmware/` | PlatformIO (C++ / LittleFS 4M2M) — K-Line ISO 9141-2, Flash engine, Hidden-SSID AP, OTA |
+| `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
+| `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
+
+ค่าลับ (SSID / รหัสผ่าน / Token) ถูกสุ่มโดย `build_motorboy_ecu.py` และฝังตรงกันทั้งสองฝั่ง
+ดูที่ `BUILD_INFO.txt` — **ห้ามเผยแพร่**
+
+## 1) ฮาร์ดแวร์
+
+```
+ESP8266 GPIO15 (TX)  ──► K-Line transceiver TXD  (L9637D / MC33290 / วงจรเทียบเท่า)
+ESP8266 GPIO13 (RX)  ◄── K-Line transceiver RXD
+K-Line transceiver K ──► ขา K-Line ของ ECU Honda (ขั้วต่อ DLC)
+12V รถ ──► บั๊กคอนเวอร์เตอร์ ──► 5V/3.3V ให้ ESP8266 และ transceiver, GND ร่วมกัน
+```
+
+* ตัว transceiver ส่ง Echo ของ TX กลับมาที่ RX (`cfg::ECHO_EXPECTED = true`) เฟิร์มแวร์ตรวจ Echo ทุกเฟรม
+* GPIO15 ต้องเป็น LOW ตอนบูต ECU อาจเห็นพัลส์ต่ำสั้น ๆ ตอนจ่ายไฟ — ควรจ่ายไฟบอร์ดให้บูตเสร็จก่อนต่อสาย K
+* ใช้ `Serial1` (GPIO2) เป็นช่อง Debug เพราะ UART0 ถูกใช้โดย K-Line
+
+## 2) ESP8266 Firmware
+
+```bash
+cd ESP8266_Firmware
+pio run -t upload          # เฟิร์มแวร์
+pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
+```
+
+* Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
+* ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
+  (หรือ `X-MotorBoy-Token` / `?token=`) มิฉะนั้นตอบ `403 Forbidden` — เปิดจากเบราว์เซอร์ทั่วไปจึงใช้ไม่ได้
+* Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
+  จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
+* Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
+  (เก็บใน `/livemap.json`) โดยไม่ต้องแฟลชเฟิร์มแวร์ใหม่
+* Flash: Auto-Detect ขนาดไฟล์ 32/48/64/96/128/192/256/384 KB, ตรวจเทียบขนาดกับ ECU,
+  Checksum อัตโนมัติ (SUM16 / SUM32 complement — เลือกจากไฟล์ `/backup_orig.bin` ถ้ามี)
+* ก่อนแฟลชครั้งแรกระบบสำรองไฟล์เดิมไว้ที่ `/backup_orig.bin` อัตโนมัติ
+* Recovery Mode: เขียน `/backup_orig.bin` กลับด้วยบล็อก 64 ไบต์ มี gap ระหว่างไบต์ 2 ms และ retry 6 ครั้ง
+* บล็อกแฟลชเมื่อแบตรถ ≤ 11.5 V หรือไม่มีข้อมูลสดจาก ECU
+* OTA: `POST /update` แบบ multipart — ฟิลด์ `firmware` = สเก็ตช์, ฟิลด์ `filesystem` = ภาพ LittleFS
+
+### โปรโตคอลที่ต้องยืนยันกับ ECU รุ่นของคุณ
+
+คำสั่งวินิจฉัยมาตรฐาน (init / Table / DTC) อยู่ใน `include/config.h` ส่วนคำสั่งอ่าน-เขียน Flash
+(`0x7B` session, `0x7C` read block, `0x7D` write block) เป็น **MotorBoy block protocol** ที่ต้องตรงกับ
+Kernel/Bootloader ที่รันอยู่บน ECU เป้าหมาย และ offset/สเกลของข้อมูลสด (`include/livemap.h`) เป็นค่าเริ่มต้น
+ควรเทียบกับ ECU จริงบนโต๊ะทดสอบก่อนใช้งานกับรถลูกค้า ทุกค่าเปลี่ยนได้ที่ไฟล์ config เดียว
+
+## 3) Android App
+
+```bash
+cd Android_App_Kotlin
+gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่านั้น (สร้าง gradlew)
+./gradlew assembleRelease
+# APK: app/build/outputs/apk/release/app-release.apk
+```
+
+* Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
+* ผู้ใช้ไม่ต้องกรอกรหัสผ่าน (ฝังใน `BuildConfig`)
+* WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
+  โดเมนอื่นถูกบล็อกทั้งหมด
+* Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`
+  เมื่อเชื่อมกล่อง (ออฟไลน์) — ตั้งค่า `MB_OTA_URL` ใน `gradle.properties`
+
+## 4) UI 3 ชั้น (MotorBoy Central V4.1 Balanced)
+
+| ชั้น | ไฟล์ | เนื้อหา |
+|---|---|---|
+| L1 CORE | `data/central.css` | โทเคนสี, สเกลตัวอักษร 40/30/16, กริด 8px, โมชัน 280ms |
+| L2 ADAPTER | `data/adapter.js` | `MOTORBOY.PROJECT.GARAGE`, One Face Rule, Universal Guard, Cue dots, Beacon, Haptics, Heartbeat |
+| L3 SKIN | `data/skin-garage.css` | สีเสริม `#FF8C00` / `#8E9BAE` และคอมโพเนนต์งานช่าง |
+
+จุดสัญญาณ 7px (ขอบบน): เวลา (ส้มกะพริบหลัง 23:00) · แบตรถ (ฟ้า >12.1V / ส้ม / แดง ≤11.5V) ·
+แบตมือถือ (ฟ้า >35% / ส้ม / แดง ≤15%) · การเชื่อมต่อ (กะพริบ→นิ่งฟ้า)
+
+ลูกเล่นวิศวกรรม: **K-Line Heartbeat** — เส้นชีพจรวาดจากเวลาตอบกลับจริงของ ECU (เงียบ = เส้นนิ่ง,
+ตอบไว = เต้นสม่ำเสมอสูง, ตอบช้า = เตี้ยสีม่วง) และ **Tactile Progress** — แรงสั่น/จังหวะแสงเปลี่ยนที่ 25/50/75/100%
+
+## ข้อควรระวัง
+
+การแฟลช ECU มีความเสี่ยงทำให้กล่องเสียหาย ใช้เฉพาะกับกล่องและรถที่คุณมีสิทธิ์ดัดแปลงตามกฎหมายท้องถิ่น
+ต่อแบตเตอรี่/เครื่องชาร์จคงที่ทุกครั้ง และทดสอบบนกล่องสำรองก่อนเสมอ

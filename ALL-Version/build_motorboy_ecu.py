@@ -2,10 +2,14 @@ import os
 import zipfile
 from pathlib import Path
 
-PROJECT_NAME = "MotorBoy_AI_TH_ECU_V4_1"
-ZIP_NAME = f"{PROJECT_NAME}.zip"
+ROOT_PROJECT = "MotorBoy_ECU_Ecosystem_V4_1"
+ESP_DIR = f"{ROOT_PROJECT}/ESP8266_Firmware"
+ANDROID_DIR = f"{ROOT_PROJECT}/Android_App_Kotlin"
+ZIP_NAME = f"{ROOT_PROJECT}.zip"
 
-# 1. platformio.ini (4M2M Partition รองรับไฟล์ 384KB+ และไลบรารีครบชุด)
+# ==============================================================================
+# 1. ESP8266 FIRMWARE (Hidden SSID + App-Only Token + /update OTA + ECU Core)
+# ==============================================================================
 PLATFORMIO_INI = r"""[env:nodemcuv2]
 platform = espressif8266
 board = nodemcuv2
@@ -20,16 +24,19 @@ lib_deps =
     bblanchon/ArduinoJson @ ^7.0.4
 """
 
-# 2. src/main.cpp (เฟิร์มแวร์ C++ จริง: K-Line 10400bps, Honda Table 0x11/0x17, DTC, Auto-Checksum 32KB-384KB, Recovery Mode)
 MAIN_CPP = r"""#include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
+#include <Updater.h>
 #include <ArduinoJson.h>
 
-const char* AP_SSID = "MotorBoy_AI_TH_ECU";
-const char* AP_PASS = "12345678";
+// Hidden AP & App-Exclusive Security Credentials (Must match Android App)
+const char* AP_SSID = "MB_ECU_HIDDEN_NODE";
+const char* AP_PASS = "MB_2026_SECURE_WIFI";
+const char* APP_SECRET_KEY = "MB_V41_SECRET_KEY_2026";
+const char* FW_VERSION = "4.5.005";
 
 #define KLINE_TX 15 // GPIO15 (D8) -> L9637D Pin 4 (TX)
 #define KLINE_RX 13 // GPIO13 (D7) -> L9637D Pin 1 (RX)
@@ -64,7 +71,19 @@ struct ChecksumResult {
 
 unsigned long lastPoll = 0;
 bool isBusyFlashing = false;
+bool shouldReboot = false;
 size_t uploadedBinSize = 0;
+
+// App-Exclusive Authorization Check
+bool isAuthorizedApp(AsyncWebServerRequest *request) {
+  if (request->hasHeader("X-MotorBoy-App")) {
+    if (request->header("X-MotorBoy-App") == APP_SECRET_KEY) return true;
+  }
+  if (request->hasParam("token")) {
+    if (request->getParam("token")->value() == APP_SECRET_KEY) return true;
+  }
+  return false;
+}
 
 uint8_t calcKLineChecksum(const uint8_t* data, size_t len) {
   uint8_t sum = 0;
@@ -83,7 +102,7 @@ void sendLog(const String& msg) {
 void sendEnding(const String& endingType, const String& oneLineTH, const String& riskNote = "") {
   JsonDocument doc;
   doc["type"] = "ending";
-  doc["endingType"] = endingType; // BULL_UP | BEAR_DOWN | SIDEWAY_WAIT | BREAKOUT_START
+  doc["endingType"] = endingType;
   doc["oneLineTH"] = oneLineTH;
   doc["riskNote"] = riskNote;
   String out;
@@ -505,7 +524,7 @@ void readFlashToBin(int sizeKB) {
 
   JsonDocument doc;
   doc["type"] = "download";
-  doc["url"] = "/dump.bin";
+  doc["url"] = "/dump.bin?token=" + String(APP_SECRET_KEY);
   String out;
   serializeJson(doc, out);
   ws.textAll(out);
@@ -610,15 +629,70 @@ void setup() {
   Serial.begin(115200);
   if (!LittleFS.begin()) return;
 
+  // Hidden Wi-Fi AP (Channel 1, SSID Hidden = true)
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.softAP(AP_SSID, AP_PASS, 1, true);
 
   ws.onEvent(onWsEvent);
   server.addHandler(&ws);
 
+  // Endpoint 1: Device Info for Android App OTA Check
+  server.on("/api/info", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!isAuthorizedApp(request)) {
+      request->send(403, "text/plain", "Access Denied: MotorBoy Official App Only");
+      return;
+    }
+    JsonDocument doc;
+    doc["device"] = "MotorBoy_ESP8266_ECU";
+    doc["version"] = FW_VERSION;
+    doc["fs_total"] = LittleFS.totalBytes();
+    doc["fs_used"] = LittleFS.usedBytes();
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+
+  // Endpoint 2: Dual-OTA Update (/update?target=firmware OR /update?target=littlefs)
+  server.on("/update", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!isAuthorizedApp(request)) {
+      request->send(403, "text/plain", "Access Denied");
+      return;
+    }
+    bool ok = !Update.hasError();
+    AsyncWebServerResponse *response = request->beginResponse(ok ? 200 : 500, "text/plain", ok ? "OTA_SUCCESS" : "OTA_FAIL");
+    response->addHeader("Connection", "close");
+    request->send(response);
+    if (ok) shouldReboot = true;
+  }, [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
+    if (!isAuthorizedApp(request)) return;
+    if (!index) {
+      isBusyFlashing = true;
+      String target = request->hasParam("target") ? request->getParam("target")->value() : "firmware";
+      int cmd = (target == "littlefs") ? U_FS : U_FLASH;
+      size_t maxSpace = (target == "littlefs")
+        ? ((size_t)&_FS_end - (size_t)&_FS_start)
+        : ((ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000);
+      Update.runAsync(true);
+      Update.begin(maxSpace, cmd);
+    }
+    if (!Update.hasError() && len) {
+      Update.write(data, len);
+    }
+    if (final) {
+      Update.end(true);
+      isBusyFlashing = false;
+    }
+  });
+
+  // Endpoint 3: Upload ECU .BIN File
   server.on("/upload", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!isAuthorizedApp(request)) {
+      request->send(403, "text/plain", "Access Denied");
+      return;
+    }
     request->send(200, "text/plain", "OK");
   }, [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
+    if (!isAuthorizedApp(request)) return;
     static File uploadFile;
     if (!index) {
       uploadedBinSize = 0;
@@ -635,11 +709,34 @@ void setup() {
     }
   });
 
-  server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html");
+  // App-Exclusive Guard for All Static Web Files
+  server.onNotFound([](AsyncWebServerRequest *request) {
+    if (!isAuthorizedApp(request)) {
+      request->send(403, "text/plain", "403 Forbidden: MotorBoy Official App Only");
+      return;
+    }
+    String path = request->url();
+    if (path == "/") path = "/index.html";
+    if (LittleFS.exists(path)) {
+      String mime = "text/plain";
+      if (path.endsWith(".html")) mime = "text/html";
+      else if (path.endsWith(".css")) mime = "text/css";
+      else if (path.endsWith(".js")) mime = "application/javascript";
+      else if (path.endsWith(".bin")) mime = "application/octet-stream";
+      request->send(LittleFS, path, mime);
+    } else {
+      request->send(404, "text/plain", "Not Found");
+    }
+  });
+
   server.begin();
 }
 
 void loop() {
+  if (shouldReboot) {
+    delay(500);
+    ESP.restart();
+  }
   ws.cleanupClients();
 
   if (!isBusyFlashing && millis() - lastPoll >= 120) {
@@ -665,13 +762,11 @@ void loop() {
 }
 """
 
-# 3. data/central.css (L1 CORE: Central Master Tokens v4.1 - ห้ามแก้ใน Skin)
-CENTRAL_CSS = r"""/* ==========================================================================
-   MOTORBOY CENTRAL V4.1 — L1 CORE TOKENS (BALANCED, NOT BIASED)
-   ห้ามแก้ไขไฟล์นี้ในระดับ Skin / โปรเจกต์
-   ========================================================================== */
+# ==============================================================================
+# 2. WEB UI ASSETS (L1 CORE + L2 ADAPTER + L3 GARAGE SKIN + PURPOSEFUL CUES)
+# ==============================================================================
+CENTRAL_CSS = r"""/* MOTORBOY CENTRAL V4.1 — L1 CORE TOKENS */
 :root {
-  /* CENTRAL - Do not change */
   --mb-face-id: MB-33-MASTER-001;
   --mb-realism: 60%;
   --mb-bg: #0A0A12;
@@ -691,363 +786,143 @@ CENTRAL_CSS = r"""/* ===========================================================
   --mb-grid: 8px;
 }
 
-* {
-  box-sizing: border-box;
-  -webkit-tap-highlight-color: transparent;
-  font-family: 'Kanit', 'Inter', 'Noto Sans Thai', system-ui, -apple-system, sans-serif;
-}
-
-body {
-  margin: 0;
-  padding: 0;
-  background-color: var(--mb-bg);
-  color: var(--mb-text);
-  font-size: 16px;
-  line-height: 1.5;
-  height: 100dvh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* Central Typography Scale: Display 40 / H1 30 / Body 16-17 */
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; font-family: 'Kanit', 'Inter', 'Noto Sans Thai', system-ui, sans-serif; }
+body { margin: 0; padding: 0; background-color: var(--mb-bg); color: var(--mb-text); font-size: 16px; line-height: 1.5; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 .mb-display { font-size: 40px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .mb-h1 { font-size: 30px; font-weight: 800; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.mb-body { font-size: 16px; line-height: 1.5; }
 .mb-caption { font-size: 13px; color: var(--mb-text-muted); }
 
-/* Central Header */
-.mb-header {
-  background: rgba(10, 10, 18, 0.90);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border-bottom: 1px solid var(--mb-border);
-  padding: calc(var(--mb-grid) * 1.5) calc(var(--mb-grid) * 2);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  z-index: 20;
+.mb-header { background: rgba(10, 10, 18, 0.90); backdrop-filter: blur(16px); border-bottom: 1px solid var(--mb-border); padding: calc(var(--mb-grid) * 1.5) calc(var(--mb-grid) * 2); display: flex; justify-content: space-between; align-items: center; z-index: 20; }
+.mb-brand { text-decoration: none; display: flex; align-items: center; gap: var(--mb-grid); }
+.mb-brand-badge { background: var(--mb-brand-red); color: #FFFFFF; font-weight: 800; font-size: 11px; padding: 2px 8px; border-radius: 6px; }
+.mb-brand-name { font-size: 18px; font-weight: 800; color: var(--mb-text); }
+
+/* Peripheral Cue Cluster (Near Clock / Battery / Wi-Fi Edge — Silent Visual Discipline) */
+.mb-cue-strip { display: flex; align-items: center; gap: 10px; background: var(--mb-surface-elevated); border: 1px solid var(--mb-border); padding: 6px 12px; border-radius: 99px; font-size: 12px; font-weight: 700; cursor: pointer; }
+.mb-cue-item { display: flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; color: var(--mb-text-muted); }
+.mb-cue-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mb-text-muted); transition: background var(--mb-t-base) ease, box-shadow var(--mb-t-base) ease; }
+
+/* Purposeful Micro-Animations (Calm, Informative Focal Pulse — Never Distracting) */
+@keyframes mbFocalPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.32; transform: scale(1.38); }
+}
+@keyframes mbActionBeacon {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 229, 255, 0.35); }
+  50% { box-shadow: 0 0 0 6px rgba(0, 229, 255, 0.0); }
 }
 
-.mb-brand {
-  text-decoration: none;
-  display: flex;
-  align-items: center;
-  gap: var(--mb-grid);
-}
+.cue-ok { background: var(--mb-cyan); box-shadow: 0 0 8px var(--mb-cyan); }
+.cue-warn { background: #FF8C00; box-shadow: 0 0 8px #FF8C00; animation: mbFocalPulse 1.6s ease-in-out infinite; }
+.cue-crit { background: var(--mb-brand-red); box-shadow: 0 0 10px var(--mb-brand-red); animation: mbFocalPulse 0.9s ease-in-out infinite; }
+.cue-online { background: var(--mb-cyan); box-shadow: 0 0 8px var(--mb-cyan); }
+.cue-offline { background: var(--mb-text-muted); animation: mbFocalPulse 2.2s ease-in-out infinite; }
 
-.mb-brand-badge {
-  background: var(--mb-brand-red);
-  color: #FFFFFF;
-  font-weight: 800;
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 6px;
-  letter-spacing: 0.6px;
-}
+/* Subtle Focal Beacon on Critical Pre-Check / Pre-Flash Buttons */
+.mb-focal-ready { animation: mbActionBeacon 2.4s ease-in-out infinite; }
 
-.mb-brand-name {
-  font-size: 18px;
-  font-weight: 800;
-  color: var(--mb-text);
-  letter-spacing: 0.4px;
-}
+.mb-main { flex: 1; overflow-y: auto; padding: calc(var(--mb-grid) * 2); padding-bottom: calc(var(--mb-grid) * 14); }
+.mb-card { background: var(--mb-surface); backdrop-filter: blur(14px); border: 1px solid var(--mb-border); border-radius: var(--mb-radius-card); padding: calc(var(--mb-grid) * 2.5); margin-bottom: calc(var(--mb-grid) * 2); }
+.mb-bento { display: grid; grid-template-columns: repeat(2, 1fr); gap: calc(var(--mb-grid) * 1.5); margin-bottom: calc(var(--mb-grid) * 2); }
 
-.mb-status-pill {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--mb-surface-elevated);
-  border: 1px solid var(--mb-border);
-  padding: 6px 12px;
-  border-radius: 99px;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-  transition: transform var(--mb-t-base) var(--mb-ease);
-}
-
-.mb-status-pill:active { transform: scale(0.96); }
-
-.mb-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--mb-text-muted);
-}
-
-.mb-dot.online {
-  background: var(--mb-cyan);
-  box-shadow: 0 0 10px var(--mb-cyan);
-}
-
-/* Main Viewport (8px Grid Rhythm) */
-.mb-main {
-  flex: 1;
-  overflow-y: auto;
-  padding: calc(var(--mb-grid) * 2);
-  padding-bottom: calc(var(--mb-grid) * 14);
-}
-
-.mb-card {
-  background: var(--mb-surface);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--mb-border);
-  border-radius: var(--mb-radius-card);
-  padding: calc(var(--mb-grid) * 2.5);
-  margin-bottom: calc(var(--mb-grid) * 2);
-  transition: transform var(--mb-t-base) var(--mb-ease), opacity var(--mb-t-base) ease;
-}
-
-.mb-bento {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: calc(var(--mb-grid) * 1.5);
-  margin-bottom: calc(var(--mb-grid) * 2);
-}
-
-/* Central Buttons (NEVER_BLOCK Safe Targets >= 48px) */
-.mb-btn {
-  width: 100%;
-  min-height: 48px;
-  padding: 12px 16px;
-  border: none;
-  border-radius: var(--mb-radius-button);
-  font-size: 16px;
-  font-weight: 700;
-  cursor: pointer;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: var(--mb-grid);
-  margin-top: calc(var(--mb-grid) * 1.5);
-  transition: transform var(--mb-t-base) var(--mb-ease), opacity var(--mb-t-base) ease;
-}
-
+.mb-btn { width: 100%; min-height: 48px; padding: 12px 16px; border: none; border-radius: var(--mb-radius-button); font-size: 16px; font-weight: 700; cursor: pointer; display: flex; justify-content: center; align-items: center; gap: var(--mb-grid); margin-top: calc(var(--mb-grid) * 1.5); transition: transform var(--mb-t-base) var(--mb-ease); }
 .mb-btn:active { transform: scale(0.97); }
 .mb-btn-violet { background: var(--mb-violet); color: #FFFFFF; }
 .mb-btn-cyan { background: var(--mb-cyan); color: #0A0A12; }
 .mb-btn-ghost { background: var(--mb-surface-elevated); border: 1px solid var(--mb-border); color: var(--mb-text); }
 
-/* Universal Guard: One-Line AI Ending Banner (Auto Hide 3000ms) */
-.mb-ending-banner {
-  position: fixed;
-  top: 68px;
-  left: 16px;
-  right: 16px;
-  background: rgba(18, 18, 30, 0.94);
-  backdrop-filter: blur(16px);
-  border: 1px solid var(--mb-violet);
-  border-radius: var(--mb-radius-button);
-  padding: 12px 16px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  z-index: 40;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(-8px);
-  transition: opacity var(--mb-t-base) ease, transform var(--mb-t-base) var(--mb-ease);
-}
+.mb-ending-banner { position: fixed; top: 68px; left: 16px; right: 16px; background: rgba(18, 18, 30, 0.94); backdrop-filter: blur(16px); border: 1px solid var(--mb-violet); border-radius: var(--mb-radius-button); padding: 12px 16px; display: flex; align-items: center; gap: 12px; z-index: 40; opacity: 0; pointer-events: none; transform: translateY(-8px); transition: opacity var(--mb-t-base) ease, transform var(--mb-t-base) var(--mb-ease); }
+.mb-ending-banner.show { opacity: 1; transform: translateY(0); }
 
-.mb-ending-banner.show {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-/* Universal Guard: Minimize 48px Assistant Bubble (Bottom-Right, Smart Avoidance) */
-.mb-guard-bubble {
-  position: fixed;
-  right: 16px;
-  bottom: 92px;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  background: var(--mb-surface-elevated);
-  border: 1px solid var(--mb-violet);
-  color: var(--mb-text);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: 800;
-  z-index: 45;
-  cursor: pointer;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
-  transition: transform var(--mb-t-base) var(--mb-ease), opacity var(--mb-t-base) ease, left var(--mb-t-base) var(--mb-ease), right var(--mb-t-base) var(--mb-ease);
-}
-
+.mb-guard-bubble { position: fixed; right: 16px; bottom: 92px; width: 48px; height: 48px; border-radius: 50%; background: var(--mb-surface-elevated); border: 1px solid var(--mb-violet); color: var(--mb-text); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; z-index: 45; cursor: pointer; }
 .mb-guard-bubble.ghost { opacity: 0.5; }
 .mb-guard-bubble.avoid-left { right: auto; left: 16px; }
 
-/* Central Bottom Navigation */
-.mb-nav-wrap {
-  position: fixed;
-  bottom: 12px;
-  left: 12px;
-  right: 12px;
-  z-index: 50;
-}
-
-.mb-nav {
-  background: rgba(14, 14, 24, 0.94);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid var(--mb-border);
-  border-radius: var(--mb-radius-card);
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  padding: 6px;
-}
-
-.mb-nav-item {
-  text-decoration: none;
-  color: var(--mb-text-muted);
-  padding: 8px 2px;
-  border-radius: var(--mb-radius-button);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 700;
-  transition: background var(--mb-t-base) ease, color var(--mb-t-base) ease;
-}
-
+.mb-nav-wrap { position: fixed; bottom: 12px; left: 12px; right: 12px; z-index: 50; }
+.mb-nav { background: rgba(14, 14, 24, 0.94); backdrop-filter: blur(20px); border: 1px solid var(--mb-border); border-radius: var(--mb-radius-card); display: grid; grid-template-columns: repeat(5, 1fr); padding: 6px; }
+.mb-nav-item { text-decoration: none; color: var(--mb-text-muted); padding: 8px 2px; border-radius: var(--mb-radius-button); display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; position: relative; }
 .mb-nav-item svg { width: 20px; height: 20px; fill: currentColor; }
-.mb-nav-item.active {
-  background: rgba(139, 92, 255, 0.18);
-  color: var(--mb-text);
-}
+.mb-nav-item.active { background: rgba(139, 92, 255, 0.18); color: var(--mb-text); }
 """
 
-# 4. data/skin-garage.css (L3 SKIN: เฉพาะโปรเจกต์ช่าง/โรงรถ - ถอดออกได้โดยไม่พัง Core)
-SKIN_GARAGE_CSS = r"""/* ==========================================================================
-   MOTORBOY CENTRAL V4.1 — L3 SKIN: GARAGE / ECU DIAGNOSTIC & FLASH
-   เฉพาะโปรเจกต์เท่านั้น ใช้ตัวแปรขึ้นต้นด้วย --mb-project-
-   ========================================================================== */
+SKIN_GARAGE_CSS = r"""/* MOTORBOY CENTRAL V4.1 — L3 SKIN: GARAGE */
 :root {
-  /* PROJECT - Change per Skin only (Max 2 Accents) */
-  --mb-project-accent-1: #FF8C00; /* PPE / Diagnostic Amber */
-  --mb-project-accent-2: #8E9BAE; /* Steel Grey */
+  --mb-project-accent-1: #FF8C00;
+  --mb-project-accent-2: #8E9BAE;
 }
-
-/* Subtle Balanced Ambient Glow (Smooth 120% - Not Turbo 140%) */
-body.skin-garage {
-  background-image:
-    radial-gradient(circle at 15% 15%, rgba(139, 92, 255, 0.14) 0%, transparent 45%),
-    radial-gradient(circle at 85% 85%, rgba(0, 229, 255, 0.10) 0%, transparent 45%);
-}
-
-.skin-rpm-bar {
-  height: 10px;
-  background: rgba(255, 255, 255, 0.06);
-  border-radius: 99px;
-  margin-top: 12px;
-  overflow: hidden;
-}
-
-.skin-rpm-fill {
-  height: 100%;
-  width: 0%;
-  border-radius: 99px;
-  background: linear-gradient(90deg, var(--mb-cyan) 0%, var(--mb-violet) 70%, var(--mb-project-accent-1) 100%);
-  transition: width 120ms linear;
-}
-
-.skin-health-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--mb-border);
-}
-
+body.skin-garage { background-image: radial-gradient(circle at 15% 15%, rgba(139, 92, 255, 0.14) 0%, transparent 45%), radial-gradient(circle at 85% 85%, rgba(0, 229, 255, 0.10) 0%, transparent 45%); }
+.skin-rpm-bar { height: 10px; background: rgba(255, 255, 255, 0.06); border-radius: 99px; margin-top: 12px; overflow: hidden; }
+.skin-rpm-fill { height: 100%; width: 0%; border-radius: 99px; background: linear-gradient(90deg, var(--mb-cyan) 0%, var(--mb-violet) 70%, var(--mb-project-accent-1) 100%); transition: width 120ms linear; }
+.skin-health-row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--mb-border); }
 .skin-health-row:last-child { border-bottom: none; padding-bottom: 0; }
-
-.skin-pill {
-  padding: 4px 12px;
-  border-radius: 99px;
-  font-size: 12px;
-  font-weight: 700;
-}
-
+.skin-pill { padding: 4px 12px; border-radius: 99px; font-size: 12px; font-weight: 700; }
 .skin-st-wait { background: rgba(142, 155, 174, 0.16); color: var(--mb-project-accent-2); }
 .skin-st-ok { background: rgba(0, 229, 255, 0.15); color: var(--mb-cyan); }
 .skin-st-warn { background: rgba(255, 140, 0, 0.18); color: var(--mb-project-accent-1); }
 .skin-st-bad { background: rgba(255, 0, 51, 0.18); color: #FF6B88; }
-
 .skin-btn-warn { background: var(--mb-project-accent-1); color: #0A0A12; }
 .skin-btn-critical { background: rgba(255, 0, 51, 0.20); border: 1px solid rgba(255, 0, 51, 0.45); color: #ECEAF4; }
-
-.skin-select {
-  width: 100%;
-  min-height: 48px;
-  padding: 12px;
-  border-radius: var(--mb-radius-button);
-  background: rgba(10, 10, 18, 0.85);
-  border: 1px solid var(--mb-border);
-  color: var(--mb-text);
-  font-size: 15px;
-  margin-bottom: 8px;
-}
-
-.skin-dropzone {
-  border: 1px dashed var(--mb-project-accent-2);
-  background: rgba(142, 155, 174, 0.06);
-  border-radius: var(--mb-radius-button);
-  padding: 16px;
-  text-align: center;
-  margin-bottom: 8px;
-}
-
-.skin-terminal {
-  background: rgba(6, 6, 12, 0.85);
-  border: 1px solid var(--mb-border);
-  border-radius: var(--mb-radius-button);
-  padding: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--mb-project-accent-2);
-  height: 120px;
-  overflow-y: auto;
-  line-height: 1.5;
-}
+.skin-select { width: 100%; min-height: 48px; padding: 12px; border-radius: var(--mb-radius-button); background: rgba(10, 10, 18, 0.85); border: 1px solid var(--mb-border); color: var(--mb-text); font-size: 15px; margin-bottom: 8px; }
+.skin-dropzone { border: 1px dashed var(--mb-project-accent-2); background: rgba(142, 155, 174, 0.06); border-radius: var(--mb-radius-button); padding: 16px; text-align: center; margin-bottom: 8px; }
+.skin-terminal { background: rgba(6, 6, 12, 0.85); border: 1px solid var(--mb-border); border-radius: var(--mb-radius-button); padding: 12px; font-family: ui-monospace, monospace; font-size: 12px; color: var(--mb-project-accent-2); height: 120px; overflow-y: auto; line-height: 1.5; }
 """
 
-# 5. data/adapter.js (L2 ADAPTER: Namespace Isolation, Conflict Guard #motorboy, Universal Guard 10 Rules)
-ADAPTER_JS = r"""/* ==========================================================================
-   MOTORBOY CENTRAL V4.1 — L2 ADAPTER (NAMESPACE, CONFLICT GUARD, UNIVERSAL GUARD)
-   ========================================================================== */
+ADAPTER_JS = r"""/* MOTORBOY CENTRAL V4.1 — L2 ADAPTER (WITH PURPOSEFUL PERIPHERAL CUES) */
 window.MOTORBOY = window.MOTORBOY || {};
 window.MOTORBOY.PROJECT = window.MOTORBOY.PROJECT || {};
 
 (function () {
-  // 1. Namespace Isolation
+  const APP_TOKEN = 'MB_V41_SECRET_KEY_2026';
   const NS = window.MOTORBOY.PROJECT.GARAGE = {
     projectId: 'GARAGE_ECU_PRO',
     version: '4.1',
     faceId: 'MB-33-MASTER-001',
+    token: APP_TOKEN,
     quietMode: false,
     lastAvoidTime: 0,
     hideTimer: null
   };
 
-  // 2. Conflict Guard & One Face Rule (#motorboy single instance check)
   function initConflictGuard() {
-    if (document.querySelector('#motorboy')) {
-      return; // Already initialized, prevent duplicate instance
-    }
+    if (document.querySelector('#motorboy')) return;
     const marker = document.createElement('div');
     marker.id = 'motorboy';
     marker.dataset.faceId = NS.faceId;
-    marker.dataset.project = NS.projectId;
     marker.style.display = 'none';
     document.body.appendChild(marker);
   }
 
-  // 3. Universal Guard: One-Line AI Ending Banner (Auto Hide 3000ms + Quiet Mode)
+  // Update Peripheral Cues near Clock / Battery / Wi-Fi Edge (Silent Self-Observation)
+  function updatePeripheralCues(batVolt, wsOnline) {
+    // 1. Clock & Guard #10 Late-Night Cue (After 23:00 -> subtle violet/amber dot)
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const clockTxt = document.getElementById('cueClockTxt');
+    const clockDot = document.getElementById('cueClockDot');
+    if (clockTxt) clockTxt.innerText = `${hh}:${mm}`;
+    if (clockDot) {
+      const isLateNight = now.getHours() >= 23 || now.getHours() < 5;
+      clockDot.className = 'mb-cue-dot ' + (isLateNight ? 'cue-warn' : 'cue-ok');
+    }
+
+    // 2. Battery Readiness Cue (Blinks amber/red automatically if < 12.0V before flashing)
+    const batTxt = document.getElementById('cueBatTxt');
+    const batDot = document.getElementById('cueBatDot');
+    if (batTxt && typeof batVolt === 'number' && batVolt > 0) {
+      batTxt.innerText = batVolt.toFixed(1) + 'V';
+      if (batDot) {
+        batDot.className = 'mb-cue-dot ' + (batVolt < 11.5 ? 'cue-crit' : batVolt < 12.1 ? 'cue-warn' : 'cue-ok');
+      }
+    }
+
+    // 3. Wi-Fi / K-Line Link Cue
+    const wifiDot = document.getElementById('cueWifiDot');
+    if (wifiDot && typeof wsOnline === 'boolean') {
+      wifiDot.className = 'mb-cue-dot ' + (wsOnline ? 'cue-online' : 'cue-offline');
+    }
+  }
+
   NS.showEnding = function (endingType, oneLineTH, riskNote) {
     if (NS.quietMode) return;
     const banner = document.getElementById('mbEndingBanner');
@@ -1055,82 +930,47 @@ window.MOTORBOY.PROJECT = window.MOTORBOY.PROJECT || {};
     const badgeEl = document.getElementById('mbEndingBadge');
     if (!banner || !textEl || !badgeEl) return;
 
-    const tagMap = {
-      BULL_UP: 'PASS',
-      BEAR_DOWN: 'ALERT',
-      SIDEWAY_WAIT: 'WAIT',
-      BREAKOUT_START: 'ACTIVE'
-    };
+    const tagMap = { BULL_UP: 'PASS', BEAR_DOWN: 'ALERT', SIDEWAY_WAIT: 'WAIT', BREAKOUT_START: 'ACTIVE' };
     badgeEl.innerText = tagMap[endingType] || 'INFO';
     textEl.innerText = riskNote ? `${oneLineTH} (${riskNote})` : oneLineTH;
 
     banner.classList.add('show');
     clearTimeout(NS.hideTimer);
-    NS.hideTimer = setTimeout(() => {
-      banner.classList.remove('show');
-    }, 3000); // Guard #5: hideAfter(3000)
+    NS.hideTimer = setTimeout(() => banner.classList.remove('show'), 3000);
   };
 
-  // 4. Universal Guard: Smart Avoidance (100px proximity to NEVER_BLOCK buttons, max 1 move per 5s)
   function initUniversalGuard() {
     const bubble = document.getElementById('mbGuardBubble');
     if (!bubble) return;
-
     bubble.addEventListener('click', () => {
       NS.quietMode = !NS.quietMode;
       bubble.innerText = NS.quietMode ? 'MUTE' : 'MB';
       bubble.classList.toggle('ghost', NS.quietMode);
-      NS.log(NS.quietMode ? '[GUARD] เปิดโหมดทำงานเงียบ (Quiet Mode)' : '[GUARD] เปิดการแจ้งเตือนปกติ');
-    });
-
-    document.addEventListener('mousemove', (e) => {
-      const now = Date.now();
-      if (now - NS.lastAvoidTime < 5000) return; // Max 1 avoidance per 5 seconds
-
-      const criticalBtns = document.querySelectorAll('[data-never-block="true"]');
-      for (const btn of criticalBtns) {
-        const rect = btn.getBoundingClientRect();
-        const nearX = e.clientX >= rect.left - 100 && e.clientX <= rect.right + 100;
-        const nearY = e.clientY >= rect.top - 100 && e.clientY <= rect.bottom + 100;
-        if (nearX && nearY) {
-          bubble.classList.toggle('avoid-left');
-          NS.lastAvoidTime = now;
-          break;
-        }
-      }
     });
   }
 
-  // 5. WebSocket Transport Bridge
   NS.initWS = function () {
-    const ws = new WebSocket(`ws://${location.hostname}/ws`);
+    const ws = new WebSocket(`ws://${location.hostname}/ws?token=${APP_TOKEN}`);
     NS.ws = ws;
 
     ws.onopen = () => {
-      const dot = document.getElementById('wsDot');
-      const txt = document.getElementById('wsText');
-      if (dot) dot.classList.add('online');
-      if (txt) txt.innerText = 'ONLINE';
+      updatePeripheralCues(null, true);
       NS.log('[ADAPTER] เชื่อมต่อ MotorBoy Central V4.1 สำเร็จ');
     };
 
     ws.onclose = () => {
-      const dot = document.getElementById('wsDot');
-      const txt = document.getElementById('wsText');
-      if (dot) dot.classList.remove('online');
-      if (txt) txt.innerText = 'OFFLINE';
+      updatePeripheralCues(null, false);
       setTimeout(NS.initWS, 2000);
     };
 
     ws.onmessage = (e) => {
       try {
         const d = JSON.parse(e.data);
-        if (d.type === 'ending') {
-          NS.showEnding(d.endingType, d.oneLineTH, d.riskNote);
+        if (d.type === 'live' && typeof d.bat === 'number') {
+          updatePeripheralCues(d.bat, true);
         }
-        if (typeof window.onECUData === 'function') {
-          window.onECUData(d);
-        }
+        if (d.type === 'ending') NS.showEnding(d.endingType, d.oneLineTH, d.riskNote);
+        if (typeof window.onECUData === 'function') window.onECUData(d);
         if (d.log) NS.log(d.log);
       } catch (err) {
         NS.log(e.data);
@@ -1143,7 +983,7 @@ window.MOTORBOY.PROJECT = window.MOTORBOY.PROJECT || {};
       NS.ws.send(cmd);
       NS.log('[CMD] ' + cmd);
     } else {
-      NS.showEnding('BEAR_DOWN', 'ยังไม่เชื่อมต่อ Wi-Fi ของอุปกรณ์ ESP8266');
+      NS.showEnding('BEAR_DOWN', 'ยังไม่เชื่อมต่อกับอุปกรณ์ ESP8266');
     }
   };
 
@@ -1158,6 +998,8 @@ window.MOTORBOY.PROJECT = window.MOTORBOY.PROJECT || {};
   window.addEventListener('DOMContentLoaded', () => {
     initConflictGuard();
     initUniversalGuard();
+    updatePeripheralCues(null, false);
+    setInterval(() => updatePeripheralCues(null, null), 15000);
     NS.initWS();
   });
 })();
@@ -1168,67 +1010,47 @@ HTML_SHELL_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#0A0A12">
 <title>__PAGE_TITLE__ — MotorBoy Central V4.1</title>
-<link rel="stylesheet" href="/central.css">
-<link rel="stylesheet" href="/skin-garage.css">
+<link rel="stylesheet" href="/central.css?token=MB_V41_SECRET_KEY_2026">
+<link rel="stylesheet" href="/skin-garage.css?token=MB_V41_SECRET_KEY_2026">
 </head>
 <body class="skin-garage">
-  <!-- CENTRAL HEADER -->
   <header class="mb-header">
-    <a href="/index.html" class="mb-brand">
+    <a href="/index.html?token=MB_V41_SECRET_KEY_2026" class="mb-brand">
       <span class="mb-brand-badge">V4.1</span>
       <span class="mb-brand-name">MotorBoy</span>
     </a>
-    <div class="mb-status-pill" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')">
-      <span class="mb-dot" id="wsDot"></span>
-      <span id="wsText">OFFLINE</span>
+    <!-- PURPOSEFUL PERIPHERAL CUES (CLOCK / BATTERY / WI-FI DOTS FOR SILENT SELF-OBSERVATION) -->
+    <div class="mb-cue-strip" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')" title="จุดสังเกตสถานะ: เวลา / แรงดันแบต / สัญญาณเชื่อมต่อ">
+      <div class="mb-cue-item"><span class="mb-cue-dot cue-ok" id="cueClockDot"></span><span id="cueClockTxt">--:--</span></div>
+      <div class="mb-cue-item"><span class="mb-cue-dot" id="cueBatDot"></span><span id="cueBatTxt">--.-V</span></div>
+      <div class="mb-cue-item"><span class="mb-cue-dot cue-offline" id="cueWifiDot"></span><span>AP</span></div>
     </div>
   </header>
 
-  <!-- UNIVERSAL GUARD: ONE-LINE ENDING BANNER (AUTO-HIDE 3000ms) -->
   <div class="mb-ending-banner" id="mbEndingBanner">
     <span class="mb-brand-badge" id="mbEndingBadge">INFO</span>
     <span class="mb-caption" id="mbEndingText" style="color:var(--mb-text);font-weight:600;">พร้อมทำงาน</span>
   </div>
 
-  <!-- MAIN VIEWPORT -->
   <main class="mb-main">
     __PAGE_CONTENT__
-    <div class="skin-terminal" id="logBox">[MotorBoy Central V4.1] Garage Skin Ready...</div>
+    <div class="skin-terminal" id="logBox">[MotorBoy Central V4.1] App-Exclusive Session Ready...</div>
   </main>
 
-  <!-- UNIVERSAL GUARD: 48px MINIMIZED ASSISTANT BUBBLE -->
-  <button type="button" class="mb-guard-bubble" id="mbGuardBubble" title="สลับโหมดทำงานเงียบ (Quiet Mode)">MB</button>
+  <button type="button" class="mb-guard-bubble" id="mbGuardBubble">MB</button>
 
-  <!-- CENTRAL 5-TAB NAVIGATION -->
   <div class="mb-nav-wrap">
     <nav class="mb-nav">
-      <a href="/index.html" class="__NAV_LIVE__">
-        <svg viewBox="0 0 24 24"><path d="M12 4a9 9 0 0 0-9 9c0 2.8 1.3 5.3 3.3 7l1.4-1.4A7 7 0 1 1 19 13c0 1.9-.8 3.7-2 4.9l1.4 1.4A8.96 8.96 0 0 0 21 13a9 9 0 0 0-9-9zm0 6a3 3 0 0 0-3 3c0 1.3.8 2.4 2 2.8V20h2v-4.2c1.2-.4 2-1.5 2-2.8a3 3 0 0 0-3-3z"/></svg>
-        <span>ค่าสด</span>
-      </a>
-      <a href="/health.html" class="__NAV_HEALTH__">
-        <svg viewBox="0 0 24 24"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.06 13.54L7.4 12l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41-5.64 5.66z"/></svg>
-        <span>เช็คสุขภาพ</span>
-      </a>
-      <a href="/dtc.html" class="__NAV_DTC__">
-        <svg viewBox="0 0 24 24"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>
-        <span>โค้ด DTC</span>
-      </a>
-      <a href="/flash.html" class="__NAV_FLASH__">
-        <svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
-        <span>แฟลชไฟล์</span>
-      </a>
-      <a href="/recovery.html" class="__NAV_RECOVERY__">
-        <svg viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>
-        <span>กู้ชีพกล่อง</span>
-      </a>
+      <a href="/index.html?token=MB_V41_SECRET_KEY_2026" class="__NAV_LIVE__"><span>ค่าสด</span></a>
+      <a href="/health.html?token=MB_V41_SECRET_KEY_2026" class="__NAV_HEALTH__"><span>เช็คสุขภาพ</span></a>
+      <a href="/dtc.html?token=MB_V41_SECRET_KEY_2026" class="__NAV_DTC__"><span>โค้ด DTC</span></a>
+      <a href="/flash.html?token=MB_V41_SECRET_KEY_2026" class="__NAV_FLASH__"><span>แฟลชไฟล์</span></a>
+      <a href="/recovery.html?token=MB_V41_SECRET_KEY_2026" class="__NAV_RECOVERY__"><span>กู้ชีพกล่อง</span></a>
     </nav>
   </div>
 
-  <script src="/adapter.js"></script>
+  <script src="/adapter.js?token=MB_V41_SECRET_KEY_2026"></script>
   <script>
 __PAGE_SCRIPT__
   </script>
@@ -1239,7 +1061,6 @@ __PAGE_SCRIPT__
 def make_layout(title, active_tab, content_html, page_script=""):
     def nav_cls(tab):
         return f"mb-nav-item {'active' if active_tab == tab else ''}".strip()
-
     html = HTML_SHELL_TEMPLATE
     html = html.replace("__PAGE_TITLE__", title)
     html = html.replace("__PAGE_CONTENT__", content_html.strip())
@@ -1251,54 +1072,25 @@ def make_layout(title, active_tab, content_html, page_script=""):
     html = html.replace("__PAGE_SCRIPT__", page_script.strip())
     return html
 
-# 6. หน้าต่างทั้ง 5 หน้า (index.html, health.html, dtc.html, flash.html, recovery.html)
 INDEX_HTML = make_layout(
     "Live Data", "live",
     r"""
     <div class="mb-card">
       <div style="display:flex; justify-content:space-between; align-items:flex-end;">
-        <div>
-          <div class="mb-caption" style="color:var(--mb-cyan); font-weight:700;">ENGINE SPEED</div>
-          <div class="mb-caption">K-Line 10400 bps</div>
-        </div>
-        <div>
-          <span class="mb-display" id="rpm">0</span>
-          <span class="mb-caption" style="font-weight:700; margin-left:4px;">RPM</span>
-        </div>
+        <div><div class="mb-caption" style="color:var(--mb-cyan); font-weight:700;">ENGINE SPEED</div><div class="mb-caption">K-Line 10400 bps</div></div>
+        <div><span class="mb-display" id="rpm">0</span><span class="mb-caption" style="font-weight:700; margin-left:4px;">RPM</span></div>
       </div>
       <div class="skin-rpm-bar"><div class="skin-rpm-fill" id="rpmBar"></div></div>
     </div>
-
     <div class="mb-bento">
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">ลิ้นเร่ง (TPS)</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="tps">0</span><span class="mb-caption"> %</span></div>
-      </div>
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">แบตเตอรี่ (BAT)</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="bat">0.0</span><span class="mb-caption"> V</span></div>
-      </div>
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">ความร้อน (ECT)</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="temp">0</span><span class="mb-caption"> °C</span></div>
-      </div>
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">O2 SENSOR</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="o2">0.00</span><span class="mb-caption"> V</span></div>
-      </div>
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">ไฟจุดระเบิด (IGN)</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="ign">0</span><span class="mb-caption"> °</span></div>
-      </div>
-      <div class="mb-card" style="margin-bottom:0;">
-        <div class="mb-caption">เวลาฉีด (INJ)</div>
-        <div class="mb-h1" style="margin-top:4px;"><span id="inj">0.0</span><span class="mb-caption"> ms</span></div>
-      </div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">ลิ้นเร่ง (TPS)</div><div class="mb-h1" style="margin-top:4px;"><span id="tps">0</span><span class="mb-caption"> %</span></div></div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">แบตเตอรี่ (BAT)</div><div class="mb-h1" style="margin-top:4px;"><span id="bat">0.0</span><span class="mb-caption"> V</span></div></div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">ความร้อน (ECT)</div><div class="mb-h1" style="margin-top:4px;"><span id="temp">0</span><span class="mb-caption"> °C</span></div></div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">O2 SENSOR</div><div class="mb-h1" style="margin-top:4px;"><span id="o2">0.00</span><span class="mb-caption"> V</span></div></div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">ไฟจุดระเบิด (IGN)</div><div class="mb-h1" style="margin-top:4px;"><span id="ign">0</span><span class="mb-caption"> °</span></div></div>
+      <div class="mb-card" style="margin-bottom:0;"><div class="mb-caption">เวลาฉีด (INJ)</div><div class="mb-h1" style="margin-top:4px;"><span id="inj">0.0</span><span class="mb-caption"> ms</span></div></div>
     </div>
-
-    <button class="mb-btn mb-btn-violet" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')" style="margin-bottom:16px;">
-      ปลุกการเชื่อมต่อกล่อง ECU (Wake Up)
-    </button>
+    <button class="mb-btn mb-btn-violet mb-focal-ready" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('WAKE')" style="margin-bottom:16px;">ปลุกการเชื่อมต่อกล่อง ECU (Wake Up)</button>
     """,
     r"""
     window.onECUData = function(d) {
@@ -1321,29 +1113,13 @@ HEALTH_HTML = make_layout(
     r"""
     <div class="mb-card">
       <div style="font-weight:800; font-size:18px; margin-bottom:4px;">สแกนสุขภาพเซ็นเซอร์ & แบตเตอรี่</div>
-      <div class="mb-caption">ตรวจสอบแรงดันไฟ แผ่นชาร์จ และค่าเพี้ยนของเซ็นเซอร์ทั้งระบบ</div>
-      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('HEALTH_CHECK')">
-        เริ่มสแกนตรวจเช็กรถทั้งระบบ
-      </button>
+      <button class="mb-btn mb-btn-cyan mb-focal-ready" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('HEALTH_CHECK')">เริ่มสแกนตรวจเช็กรถทั้งระบบ</button>
     </div>
-
     <div class="mb-card">
-      <div class="skin-health-row">
-        <div><div style="font-weight:700;">แบตเตอรี่ & ระบบชาร์จ</div><div class="mb-caption" id="h-bat-desc">รอการตรวจสอบ</div></div>
-        <span class="skin-pill skin-st-wait" id="h-bat-badge">รอสแกน</span>
-      </div>
-      <div class="skin-health-row">
-        <div><div style="font-weight:700;">เซ็นเซอร์ลิ้นเร่ง (TPS)</div><div class="mb-caption" id="h-tps-desc">รอการตรวจสอบ</div></div>
-        <span class="skin-pill skin-st-wait" id="h-tps-badge">รอสแกน</span>
-      </div>
-      <div class="skin-health-row">
-        <div><div style="font-weight:700;">เซ็นเซอร์อุณหภูมิ (ECT/EOT)</div><div class="mb-caption" id="h-ect-desc">รอการตรวจสอบ</div></div>
-        <span class="skin-pill skin-st-wait" id="h-ect-badge">รอสแกน</span>
-      </div>
-      <div class="skin-health-row">
-        <div><div style="font-weight:700;">เซ็นเซอร์แรงดันอากาศ (MAP/IAT)</div><div class="mb-caption" id="h-map-desc">รอการตรวจสอบ</div></div>
-        <span class="skin-pill skin-st-wait" id="h-map-badge">รอสแกน</span>
-      </div>
+      <div class="skin-health-row"><div><div style="font-weight:700;">แบตเตอรี่ & ระบบชาร์จ</div><div class="mb-caption" id="h-bat-desc">รอการตรวจสอบ</div></div><span class="skin-pill skin-st-wait" id="h-bat-badge">รอสแกน</span></div>
+      <div class="skin-health-row"><div><div style="font-weight:700;">เซ็นเซอร์ลิ้นเร่ง (TPS)</div><div class="mb-caption" id="h-tps-desc">รอการตรวจสอบ</div></div><span class="skin-pill skin-st-wait" id="h-tps-badge">รอสแกน</span></div>
+      <div class="skin-health-row"><div><div style="font-weight:700;">เซ็นเซอร์อุณหภูมิ (ECT/EOT)</div><div class="mb-caption" id="h-ect-desc">รอการตรวจสอบ</div></div><span class="skin-pill skin-st-wait" id="h-ect-badge">รอสแกน</span></div>
+      <div class="skin-health-row"><div><div style="font-weight:700;">เซ็นเซอร์แรงดันอากาศ (MAP/IAT)</div><div class="mb-caption" id="h-map-desc">รอการตรวจสอบ</div></div><span class="skin-pill skin-st-wait" id="h-map-badge">รอสแกน</span></div>
     </div>
     """,
     r"""
@@ -1368,24 +1144,13 @@ DTC_HTML = make_layout(
     "DTC Codes", "dtc",
     r"""
     <div class="mb-card">
-      <div style="font-weight:800; font-size:18px; margin-bottom:4px;">อ่าน / ลบโค้ดปัญหา (DTC)</div>
-      <div class="mb-caption" style="margin-bottom:12px;">ตรวจสอบรหัสข้อผิดพลาดในหน่วยความจำ ECU</div>
-      <div id="dtcList" style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:14px; min-height:100px; margin-bottom:8px;">
-        <span class="mb-caption">กดปุ่ม "อ่านโค้ดปัญหา" เพื่อตรวจสอบ...</span>
-      </div>
-      <button class="mb-btn skin-btn-warn" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('READ_DTC')">
-        อ่านโค้ดปัญหา (Read DTC)
-      </button>
-      <button class="mb-btn skin-btn-critical" data-never-block="true" onclick="if(confirm('ยืนยันลบโค้ดปัญหาทั้งหมดและรีเซ็ตกล่อง?')) MOTORBOY.PROJECT.GARAGE.sendCmd('CLEAR_DTC')">
-        ลบโค้ด & รีเซ็ตกล่อง (Clear DTC)
-      </button>
+      <div style="font-weight:800; font-size:18px; margin-bottom:12px;">อ่าน / ลบโค้ดปัญหา (DTC)</div>
+      <div id="dtcList" style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:14px; min-height:100px; margin-bottom:8px;"><span class="mb-caption">กดปุ่ม "อ่านโค้ดปัญหา" เพื่อตรวจสอบ...</span></div>
+      <button class="mb-btn skin-btn-warn mb-focal-ready" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('READ_DTC')">อ่านโค้ดปัญหา (Read DTC)</button>
+      <button class="mb-btn skin-btn-critical" data-never-block="true" onclick="if(confirm('ยืนยันลบโค้ดปัญหาทั้งหมด?')) MOTORBOY.PROJECT.GARAGE.sendCmd('CLEAR_DTC')">ลบโค้ด & รีเซ็ตกล่อง (Clear DTC)</button>
     </div>
     """,
-    r"""
-    window.onECUData = function(d) {
-      if (d.type === 'dtc') document.getElementById('dtcList').innerHTML = d.html;
-    };
-    """
+    r"""window.onECUData = function(d) { if (d.type === 'dtc') document.getElementById('dtcList').innerHTML = d.html; };"""
 )
 
 FLASH_HTML = make_layout(
@@ -1399,33 +1164,24 @@ FLASH_HTML = make_layout(
         <option value="56">56 KB — Click125i / PCX125-150 ACG</option>
         <option value="64" selected>64 KB — Wave125i / MSX SF / CBR150R</option>
         <option value="96">96 KB — PCX150 / Click150i</option>
-        <option value="128">128 KB — New Wave110i LED / PCX160 / Click160</option>
+        <option value="128">128 KB — New Wave110i LED / PCX160</option>
         <option value="256">256 KB — CBR250RR / CBR300R / Forza 350</option>
         <option value="384">384 KB — Honda 500cc - 650cc BigBike</option>
       </select>
-      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('READ_FLASH:' + document.getElementById('readSize').value)">
-        ดูดไฟล์จากกล่อง (.BIN)
-      </button>
+      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('READ_FLASH:' + document.getElementById('readSize').value)">ดูดไฟล์จากกล่อง (.BIN)</button>
     </div>
-
     <div class="mb-card">
       <div style="font-weight:800; font-size:18px; margin-bottom:8px;">2. แฟลชไฟล์ & ซ่อม Checksum</div>
-      <div class="skin-dropzone"><input type="file" id="binFile" accept=".bin" style="width:100%; color:var(--mb-text); font-size:14px;"></div>
-      <button class="mb-btn mb-btn-ghost" onclick="uploadAndCheck()">อัปโหลด & ตรวจเช็ก/ซ่อม Checksum</button>
-      <button class="mb-btn mb-btn-violet" data-never-block="true" onclick="if(confirm('คำเตือน: ห้ามปิดสวิตช์กุญแจระหว่างแฟลช! ยืนยันเริ่ม?')) MOTORBOY.PROJECT.GARAGE.sendCmd('START_FLASH')">
-        บันทึกงานแฟลชลงกล่อง ECU (Write)
-      </button>
-
+      <div class="skin-dropzone"><input type="file" id="binFile" accept=".bin" style="width:100%; color:var(--mb-text);"></div>
+      <button class="mb-btn mb-btn-ghost mb-focal-ready" id="btnCheckBin" onclick="uploadAndCheck()">อัปโหลด & ตรวจเช็ก/ซ่อม Checksum</button>
+      <button class="mb-btn mb-btn-violet" id="btnWriteBin" data-never-block="true" onclick="if(confirm('ห้ามปิดสวิตช์กุญแจระหว่างแฟลช! ยืนยัน?')) MOTORBOY.PROJECT.GARAGE.sendCmd('START_FLASH')">บันทึกงานแฟลชลงกล่อง ECU (Write)</button>
       <div id="csReport" style="display:none; background:rgba(6,6,12,0.75); border-left:3px solid var(--mb-violet); border-radius:10px; padding:12px; font-size:13px; margin-top:12px;">
         <div><strong>รุ่นไฟล์:</strong> <span id="cs-family" style="color:var(--mb-cyan);">-</span></div>
         <div><strong>Algorithm:</strong> <span id="cs-algo">-</span></div>
         <div><strong>Offset:</strong> <span id="cs-offset">-</span></div>
         <div><strong>สถานะ:</strong> <span id="cs-status">-</span></div>
       </div>
-
-      <div id="progWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;">
-        <div id="progBar" style="height:100%; width:0%; background:var(--mb-cyan); transition:width 0.2s;"></div>
-      </div>
+      <div id="progWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;"><div id="progBar" style="height:100%; width:0%; background:var(--mb-cyan);"></div></div>
     </div>
     """,
     r"""
@@ -1434,8 +1190,11 @@ FLASH_HTML = make_layout(
       if (!f.files.length) return MOTORBOY.PROJECT.GARAGE.showEnding('BEAR_DOWN', 'กรุณาเลือกไฟล์ .bin ก่อนอัปโหลด');
       const fd = new FormData();
       fd.append('file', f.files[0]);
-      MOTORBOY.PROJECT.GARAGE.log('[UPLOAD] กำลังส่งไฟล์เข้า ESP8266...');
-      const res = await fetch('/upload', { method: 'POST', body: fd });
+      const res = await fetch('/upload', {
+        method: 'POST',
+        headers: { 'X-MotorBoy-App': MOTORBOY.PROJECT.GARAGE.token },
+        body: fd
+      });
       if (res.ok) MOTORBOY.PROJECT.GARAGE.sendCmd('CHECK_BIN');
     }
     window.onECUData = function(d) {
@@ -1445,6 +1204,8 @@ FLASH_HTML = make_layout(
         document.getElementById('cs-algo').innerText = d.algo;
         document.getElementById('cs-offset').innerText = d.offset;
         document.getElementById('cs-status').innerHTML = d.status;
+        document.getElementById('btnCheckBin').classList.remove('mb-focal-ready');
+        document.getElementById('btnWriteBin').classList.add('mb-focal-ready');
       } else if (d.type === 'progress') {
         document.getElementById('progWrap').style.display = 'block';
         document.getElementById('progBar').style.width = d.val + '%';
@@ -1459,40 +1220,21 @@ RECOVERY_HTML = make_layout(
     "Recovery Mode", "recovery",
     r"""
     <div class="mb-card" style="border-color: rgba(255, 140, 0, 0.35);">
-      <div style="font-weight:800; font-size:18px; color:var(--mb-project-accent-1); margin-bottom:4px;">โหมดกู้ชีพกล่อง (ECU Recovery)</div>
-      <div class="mb-caption" style="margin-bottom:12px;">กู้คืนกล่องที่แฟลชสะดุด ไฟตก หรือเข้าโหมดปกติไม่ได้</div>
-
+      <div style="font-weight:800; font-size:18px; color:var(--mb-project-accent-1); margin-bottom:12px;">โหมดกู้ชีพกล่อง (ECU Recovery)</div>
       <div class="mb-bento" style="margin-bottom:8px;">
-        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;">
-          <div class="mb-caption">BOOTLOADER</div>
-          <div style="font-weight:700; font-size:14px; color:var(--mb-cyan);" id="rec-boot-state">READY / IDLE</div>
-        </div>
-        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;">
-          <div class="mb-caption">BACKUP FILE</div>
-          <div style="font-weight:700; font-size:14px;">/backup_orig.bin</div>
-        </div>
+        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;"><div class="mb-caption">BOOTLOADER</div><div style="font-weight:700; font-size:14px; color:var(--mb-cyan);" id="rec-boot-state">READY / IDLE</div></div>
+        <div style="background:rgba(6,6,12,0.7); border:1px solid var(--mb-border); border-radius:14px; padding:10px 12px;"><div class="mb-caption">BACKUP FILE</div><div style="font-weight:700; font-size:14px;">/backup_orig.bin</div></div>
       </div>
-
-      <button class="mb-btn mb-btn-violet" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('FORCE_BOOT')">
-        1. บังคับปลุกเข้าโหมด Bootloader
-      </button>
-      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="if(confirm('ยืนยันกู้คืนไฟล์ต้นฉบับ (/backup_orig.bin) กลับลงกล่อง?')) MOTORBOY.PROJECT.GARAGE.sendCmd('RESTORE_BACKUP')">
-        2. กู้คืนไฟล์สำรองเดิมอัตโนมัติ
-      </button>
-      <button class="mb-btn skin-btn-warn" data-never-block="true" onclick="if(confirm('เริ่มเขียนกู้ชีพความเร็วต่ำ (Safe-Speed 64-Byte)? ห้ามตัดไฟเลี้ยง!')) MOTORBOY.PROJECT.GARAGE.sendCmd('RECOVERY_FLASH')">
-        3. เขียนกู้ชีพ Safe-Speed (64-Byte Block)
-      </button>
-
-      <div id="recProgWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;">
-        <div id="recProgBar" style="height:100%; width:0%; background:var(--mb-project-accent-1); transition:width 0.2s;"></div>
-      </div>
+      <button class="mb-btn mb-btn-violet mb-focal-ready" onclick="MOTORBOY.PROJECT.GARAGE.sendCmd('FORCE_BOOT')">1. บังคับปลุกเข้าโหมด Bootloader</button>
+      <button class="mb-btn mb-btn-cyan" data-never-block="true" onclick="if(confirm('ยืนยันกู้คืนไฟล์สำรอง?')) MOTORBOY.PROJECT.GARAGE.sendCmd('RESTORE_BACKUP')">2. กู้คืนไฟล์สำรองเดิมอัตโนมัติ</button>
+      <button class="mb-btn skin-btn-warn" data-never-block="true" onclick="if(confirm('เริ่มเขียนกู้ชีพความเร็วต่ำ?')) MOTORBOY.PROJECT.GARAGE.sendCmd('RECOVERY_FLASH')">3. เขียนกู้ชีพ Safe-Speed (64-Byte Block)</button>
+      <div id="recProgWrap" style="background:rgba(255,255,255,0.08); border-radius:99px; height:8px; margin-top:12px; display:none; overflow:hidden;"><div id="recProgBar" style="height:100%; width:0%; background:var(--mb-project-accent-1);"></div></div>
     </div>
     """,
     r"""
     window.onECUData = function(d) {
-      if (d.type === 'recovery_state') {
-        document.getElementById('rec-boot-state').innerText = d.bootState;
-      } else if (d.type === 'progress') {
+      if (d.type === 'recovery_state') document.getElementById('rec-boot-state').innerText = d.bootState;
+      else if (d.type === 'progress') {
         document.getElementById('recProgWrap').style.display = 'block';
         document.getElementById('recProgBar').style.width = d.val + '%';
       }
@@ -1500,37 +1242,624 @@ RECOVERY_HTML = make_layout(
     """
 )
 
-README_MD = r"""# MotorBoy Central V4.1 — ESP8266 Wi-Fi ECU Tool (Garage Skin)
+# ==============================================================================
+# 3. ANDROID APP (KOTLIN): Android 8.0+ (API 26) Universal Wi-Fi + WebView + OTA
+# ==============================================================================
+ANDROID_MANIFEST = r"""<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.motorboy.ecutool">
 
-## สถาปัตยกรรม 3 ชั้น (MotorBoy Central V4.1 Balanced)
-1. **L1 CORE (`data/central.css`):** โทเคนกลาง (`--mb-bg`, `--mb-brand-red`, `--mb-violet`, `--mb-cyan`, `--mb-text`, กริด `8px`, โมชัน `280ms`) ห้ามแก้ใน Skin
-2. **L2 ADAPTER (`data/adapter.js`):** แยก Namespace `MOTORBOY.PROJECT.GARAGE`, ระบบป้องกันสร้างซ้ำ `#motorboy` (One Face Rule), และระบบป้องกันการบังปุ่มสำคัญ (Universal Guard 10 ข้อ)
-3. **L3 SKIN (`data/skin-garage.css`):** สีเสริมเฉพาะงานช่าง/โรงรถ (`--mb-project-accent-1: #FF8C00`, `--mb-project-accent-2: #8E9BAE`) ถอดออกได้โดยไม่กระทบ Core
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
 
-## คำสั่ง Build & Upload ด้วย PlatformIO CLI
+    <application
+        android:allowBackup="false"
+        android:label="MotorBoy ECU Pro"
+        android:usesCleartextTraffic="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"""
+
+ANDROID_BUILD_GRADLE = r"""plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.motorboy.ecutool'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.motorboy.ecutool"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "4.5.005"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
+"""
+
+ANDROID_MAIN_ACTIVITY = r"""package com.motorboy.ecutool
+
+import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkInfo
+import android.net.NetworkRequest
+import android.net.wifi.WifiConfiguration
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val ESP_SSID = "MB_ECU_HIDDEN_NODE"
+        private const val ESP_PASS = "MB_2026_SECURE_WIFI"
+        private const val APP_SECRET_KEY = "MB_V41_SECRET_KEY_2026"
+        private const val ESP_BASE_URL = "http://192.168.4.1"
+        private const val CLOUD_MANIFEST_URL = "https://raw.githubusercontent.com/sirisakboy/remap-core/main/ota_manifest.json"
+        private const val REQ_PERMISSIONS = 1001
+    }
+
+    private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var wifiManager: WifiManager
+    private lateinit var webView: WebView
+    private lateinit var statusText: TextView
+    private lateinit var phoneBatCueDot: View
+    private lateinit var phoneWifiCueDot: View
+    private lateinit var phoneClockCueText: TextView
+    private lateinit var btnConnectEcu: Button
+    private lateinit var btnCheckCloudOta: Button
+    private lateinit var btnPushOtaToEsp: Button
+    private var ecuNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var legacyWifiReceiver: BroadcastReceiver? = null
+    private var phoneCueReceiver: BroadcastReceiver? = null
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF0A0A12.toInt())
+        }
+
+        val controlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 20, 24, 14)
+        }
+
+        // Top Peripheral Cue Row (Near Phone Clock / Battery / Wi-Fi Status Bar)
+        val topCueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        statusText = TextView(this).apply {
+            text = "พร้อมทำงาน (Android 8.0+)"
+            setTextColor(0xFF00E5FF.toInt())
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f)
+        }
+
+        phoneBatCueDot = createPulseDot(0xFF00E5FF.toInt())
+        phoneWifiCueDot = createPulseDot(0xFF9894AB.toInt())
+        phoneClockCueText = TextView(this).apply {
+            setTextColor(0xFF9894AB.toInt())
+            textSize = 12f
+            setPadding(12, 0, 0, 0)
+        }
+
+        topCueRow.addView(statusText)
+        topCueRow.addView(phoneBatCueDot)
+        topCueRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(12, 1) })
+        topCueRow.addView(phoneWifiCueDot)
+        topCueRow.addView(phoneClockCueText)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 12, 0, 0)
+        }
+
+        btnConnectEcu = Button(this).apply {
+            text = "1. ต่อกล่อง ECU"
+            setOnClickListener { ensurePermissionsAndConnect() }
+        }
+
+        btnCheckCloudOta = Button(this).apply {
+            text = "2. โหลดอัปเดต"
+            setOnClickListener { downloadCloudOtaPackage() }
+        }
+
+        btnPushOtaToEsp = Button(this).apply {
+            text = "3. อัปเดตบอร์ด"
+            visibility = View.GONE
+            setOnClickListener { pushOtaToEsp8266() }
+        }
+
+        btnRow.addView(btnConnectEcu)
+        btnRow.addView(btnCheckCloudOta)
+        btnRow.addView(btnPushOtaToEsp)
+
+        controlBar.addView(topCueRow)
+        controlBar.addView(btnRow)
+
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.userAgentString = "MotorBoyOfficialApp/4.1 Android"
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val url = request?.url?.toString() ?: return false
+                    if (url.startsWith(ESP_BASE_URL)) {
+                        loadSecureEspUrl(url)
+                        return true
+                    }
+                    return false
+                }
+            }
+        }
+
+        root.addView(controlBar)
+        root.addView(webView, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            0,
+            1.0f
+        ))
+        setContentView(root)
+        startPhonePeripheralCues()
+    }
+
+    private fun createPulseDot(colorInt: Int): View {
+        return View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(18, 18)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colorInt)
+            }
+        }
+    }
+
+    private fun setDotState(dot: View, colorInt: Int, shouldBlink: Boolean) {
+        (dot.background as? GradientDrawable)?.setColor(colorInt)
+        val existingAnim = dot.tag as? ObjectAnimator
+        existingAnim?.cancel()
+        if (shouldBlink) {
+            val anim = ObjectAnimator.ofFloat(dot, "alpha", 1.0f, 0.25f).apply {
+                duration = 750
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                start()
+            }
+            dot.tag = anim
+        } else {
+            dot.alpha = 1.0f
+        }
+    }
+
+    private fun startPhonePeripheralCues() {
+        updatePhoneClockAndBattery()
+        phoneCueReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                updatePhoneClockAndBattery()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_TIME_TICK)
+        }
+        registerReceiver(phoneCueReceiver, filter)
+    }
+
+    private fun updatePhoneClockAndBattery() {
+        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        phoneClockCueText.text = timeStr
+
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        when {
+            pct in 1..20 -> setDotState(phoneBatCueDot, 0xFFFF0033.toInt(), true)  // Critical low battery blink
+            pct in 21..35 -> setDotState(phoneBatCueDot, 0xFFFF8C00.toInt(), true) // Low battery warning blink
+            else -> setDotState(phoneBatCueDot, 0xFF00E5FF.toInt(), false)         // Ready steady cyan
+        }
+    }
+
+    private fun ensurePermissionsAndConnect() {
+        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
+            return
+        }
+        connectToHiddenEspWifi()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMISSIONS && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            connectToHiddenEspWifi()
+        } else {
+            statusText.text = "กรุณาอนุญาตสิทธิ์ Location/Wi-Fi เพื่อค้นหากล่อง ECU อัตโนมัติ"
+        }
+    }
+
+    private fun connectToHiddenEspWifi() {
+        setDotState(phoneWifiCueDot, 0xFFFF8C00.toInt(), true) // Blinking amber while searching AP
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            connectAndroid10Plus()
+        } else {
+            connectAndroid8And9()
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private fun connectAndroid10Plus() {
+        statusText.text = "กำลังเชื่อมต่ออุปกรณ์ MotorBoy ECU (Android 10+)..."
+        val specifier = WifiNetworkSpecifier.Builder()
+            .setSsid(ESP_SSID)
+            .setWpa2Passphrase(ESP_PASS)
+            .setIsHiddenSsid(true)
+            .build()
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specifier)
+            .build()
+
+        ecuNetworkCallback?.let { connectivityManager.unregisterNetworkCallback(it) }
+        ecuNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                connectivityManager.bindProcessToNetwork(network)
+                runOnUiThread {
+                    setDotState(phoneWifiCueDot, 0xFF00E5FF.toInt(), false)
+                    statusText.text = "เชื่อมต่อกล่อง ECU สำเร็จ (App-Exclusive)"
+                    loadSecureEspUrl("$ESP_BASE_URL/index.html")
+                    checkEspFirmwareVersion()
+                }
+            }
+
+            override fun onUnavailable() {
+                runOnUiThread {
+                    setDotState(phoneWifiCueDot, 0xFFFF0033.toInt(), true)
+                    statusText.text = "ไม่พบกล่อง ECU (ตรวจสอบสวิตช์กุญแจ)"
+                }
+            }
+        }
+        connectivityManager.requestNetwork(request, ecuNetworkCallback!!)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun connectAndroid8And9() {
+        statusText.text = "กำลังเชื่อมต่ออุปกรณ์ MotorBoy ECU (Android 8/9)..."
+        if (!wifiManager.isWifiEnabled) {
+            wifiManager.isWifiEnabled = true
+        }
+
+        val conf = WifiConfiguration().apply {
+            SSID = "\"$ESP_SSID\""
+            preSharedKey = "\"$ESP_PASS\""
+            hiddenSSID = true
+            allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
+        }
+
+        wifiManager.configuredNetworks?.filter { it.SSID == "\"$ESP_SSID\"" }?.forEach {
+            wifiManager.removeNetwork(it.networkId)
+        }
+
+        val netId = wifiManager.addNetwork(conf)
+        if (netId == -1) {
+            setDotState(phoneWifiCueDot, 0xFFFF0033.toInt(), true)
+            statusText.text = "ไม่สามารถเพิ่มการตั้งค่า Wi-Fi ของกล่องได้"
+            return
+        }
+
+        unregisterLegacyReceiver()
+        legacyWifiReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val info = intent?.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
+                if (info != null && info.isConnected) {
+                    val currentSsid = wifiManager.connectionInfo?.ssid ?: ""
+                    if (currentSsid == "\"$ESP_SSID\"") {
+                        bindCurrentWifiProcess()
+                        setDotState(phoneWifiCueDot, 0xFF00E5FF.toInt(), false)
+                        statusText.text = "เชื่อมต่อกล่อง ECU สำเร็จ (Android 8/9)"
+                        loadSecureEspUrl("$ESP_BASE_URL/index.html")
+                        checkEspFirmwareVersion()
+                    }
+                }
+            }
+        }
+        registerReceiver(legacyWifiReceiver, IntentFilter(WifiManager.NETWORK_STATE_CHANGED_ACTION))
+
+        wifiManager.disconnect()
+        wifiManager.enableNetwork(netId, true)
+        wifiManager.reconnect()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun bindCurrentWifiProcess() {
+        for (network in connectivityManager.allNetworks) {
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                connectivityManager.bindProcessToNetwork(network)
+                break
+            }
+        }
+    }
+
+    private fun unregisterLegacyReceiver() {
+        legacyWifiReceiver?.let {
+            try { unregisterReceiver(it) } catch (_: Exception) { }
+            legacyWifiReceiver = null
+        }
+    }
+
+    private fun loadSecureEspUrl(url: String) {
+        val headers = mapOf("X-MotorBoy-App" to APP_SECRET_KEY)
+        webView.loadUrl(url, headers)
+    }
+
+    private fun downloadCloudOtaPackage() {
+        connectivityManager.bindProcessToNetwork(null)
+        statusText.text = "กำลังตรวจสอบอัปเดตเฟิร์มแวร์ออนไลน์..."
+
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val req = Request.Builder().url(CLOUD_MANIFEST_URL).build()
+                val resp = httpClient.newCall(req).execute()
+                val jsonStr = resp.body?.string() ?: throw Exception("Empty manifest")
+                val json = JSONObject(jsonStr)
+                val latestVer = json.getString("version")
+                val fwUrl = json.getString("firmware_url")
+                val fsUrl = json.getString("littlefs_url")
+
+                downloadFileToLocal(fwUrl, File(filesDir, "firmware.bin"))
+                downloadFileToLocal(fsUrl, File(filesDir, "littlefs.bin"))
+
+                getSharedPreferences("ota_prefs", MODE_PRIVATE).edit()
+                    .putString("downloaded_version", latestVer)
+                    .apply()
+
+                withContext(Dispatchers.Main) {
+                    statusText.text = "โหลดเวอร์ชัน $latestVer สำเร็จ! กด '1. ต่อกล่อง ECU'"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    statusText.text = "โหลดอัปเดตไม่สำเร็จ: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun downloadFileToLocal(url: String, destFile: File) {
+        val req = Request.Builder().url(url).build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+            resp.body?.byteStream()?.use { input ->
+                destFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+    }
+
+    private fun checkEspFirmwareVersion() {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val req = Request.Builder()
+                    .url("$ESP_BASE_URL/api/info")
+                    .addHeader("X-MotorBoy-App", APP_SECRET_KEY)
+                    .build()
+                val resp = httpClient.newCall(req).execute()
+                val info = JSONObject(resp.body?.string() ?: "{}")
+                val boardVer = info.optString("version", "0.0.0")
+                val localVer = getSharedPreferences("ota_prefs", MODE_PRIVATE)
+                    .getString("downloaded_version", "") ?: ""
+
+                withContext(Dispatchers.Main) {
+                    if (localVer.isNotEmpty() && localVer != boardVer && File(filesDir, "firmware.bin").exists()) {
+                        btnPushOtaToEsp.visibility = View.VISIBLE
+                        statusText.text = "พบอัปเดตใหม่ ($boardVer -> $localVer) กด '3. อัปเดตบอร์ด'"
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun pushOtaToEsp8266() {
+        val fwFile = File(filesDir, "firmware.bin")
+        val fsFile = File(filesDir, "littlefs.bin")
+        if (!fwFile.exists()) return
+
+        statusText.text = "กำลังอัปเดตเฟิร์มแวร์ (ห้ามปิดสวิตช์กุญแจ)..."
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (fsFile.exists()) {
+                    uploadOtaBinary("$ESP_BASE_URL/update?target=littlefs", fsFile)
+                }
+                uploadOtaBinary("$ESP_BASE_URL/update?target=firmware", fwFile)
+
+                withContext(Dispatchers.Main) {
+                    btnPushOtaToEsp.visibility = View.GONE
+                    statusText.text = "อัปเดตสำเร็จ! บอร์ดกำลังรีบูต..."
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    statusText.text = "อัปเดตล้มเหลว: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun uploadOtaBinary(endpoint: String, binFile: File) {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("update", binFile.name, binFile.asRequestBody("application/octet-stream".toMediaType()))
+            .build()
+
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("X-MotorBoy-App", APP_SECRET_KEY)
+            .post(body)
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw Exception("OTA HTTP ${resp.code}")
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        phoneCueReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) { } }
+        unregisterLegacyReceiver()
+        ecuNetworkCallback?.let { connectivityManager.unregisterNetworkCallback(it) }
+        connectivityManager.bindProcessToNetwork(null)
+    }
+}
+"""
+
+OTA_MANIFEST_SAMPLE = r"""{
+  "version": "4.5.006",
+  "release_date": "2026-12-28",
+  "firmware_url": "https://github.com/sirisakboy/remap-core/releases/download/v4.5.006/firmware.bin",
+  "littlefs_url": "https://github.com/sirisakboy/remap-core/releases/download/v4.5.006/littlefs.bin",
+  "notes": "App-Exclusive Hidden AP + Dual OTA + Android 8.0+ + Peripheral Visual Cues"
+}
+"""
+
+ROOT_README = r"""# MotorBoy ECU Ecosystem V4.1 (ESP8266 Hidden AP + Android 8.0+ App-Exclusive + Peripheral Visual Cues)
+
+## แนวคิดแอนิเมชันเพื่อการสังเกต (Purposeful Peripheral Cues)
+แทนที่จะขึ้นข้อความเตือนรบกวนสายตา ระบบฝังจุดสัญญาณไฟขนาดเล็กไว้ที่ขอบบนของหน้าจอ (ใกล้ตำแหน่งนาฬิกา แบตเตอรี่ และ Wi-Fi ของมือถือ) และจุดโฟกัสขั้นตอนสำคัญ:
+1. **จุดสัญญาณเวลา (Clock Cue):** กะพริบสีส้มอัตโนมัติหลัง 23:00 น. เพื่อเตือนให้ช่างระวังความล้าและเข้าโหมดทำงานเงียบ
+2. **จุดสัญญาณแบตเตอรี่ (Battery Cue — ทั้งแบตรถและแบตมือถือ):**
+   - สีฟ้า (Cyan) นิ่ง = แรงดันพร้อมแฟลช (`> 12.1V` / แบตมือถือ `> 35%`)
+   - กะพริบสีส้ม (`11.5V–12.1V`) หรือกะพริบสีแดง (`< 11.5V`) = เตือนให้ช่างสังเกตเห็นเองก่อนกดแฟลชหรือสแกน
+3. **จุดสัญญาณเชื่อมต่อ (Wi-Fi / AP Cue):** กะพริบขณะค้นหากล่องและนิ่งเป็นสีฟ้าเมื่อเชื่อมต่อสมบูรณ์
+4. **จุดนำสายตาตามขั้นตอน (Action Beacon):** วงแสงกะพริบเบาๆ 2.4 วินาทีที่ปุ่ม "อัปโหลด & ตรวจเช็ก Checksum" ก่อน แล้วจึงย้ายไปที่ปุ่ม "บันทึกงานแฟลชลงกล่อง" เมื่อตรวจผ่าน
+
+## คำสั่ง Build & Flash ฝั่ง ESP8266
 %%LMDX_PARSER_PROTECT%%```bash
+cd ESP8266_Firmware
 pio run -t upload
 pio run -t uploadfs
 %%LMDX_PARSER_PROTECT%%```
 """
 
-def build_project():
-    base = Path(PROJECT_NAME)
-    (base / "src").mkdir(parents=True, exist_ok=True)
-    (base / "data").mkdir(parents=True, exist_ok=True)
+def build_ecosystem():
+    esp = Path(ESP_DIR)
+    and_app = Path(ANDROID_DIR)
+
+    (esp / "src").mkdir(parents=True, exist_ok=True)
+    (esp / "data").mkdir(parents=True, exist_ok=True)
+    (and_app / "app/src/main/java/com/motorboy/ecutool").mkdir(parents=True, exist_ok=True)
 
     files = {
-        base / "platformio.ini": PLATFORMIO_INI,
-        base / "README.md": README_MD,
-        base / "src" / "main.cpp": MAIN_CPP,
-        base / "data" / "central.css": CENTRAL_CSS,
-        base / "data" / "skin-garage.css": SKIN_GARAGE_CSS,
-        base / "data" / "adapter.js": ADAPTER_JS,
-        base / "data" / "index.html": INDEX_HTML,
-        base / "data" / "health.html": HEALTH_HTML,
-        base / "data" / "dtc.html": DTC_HTML,
-        base / "data" / "flash.html": FLASH_HTML,
-        base / "data" / "recovery.html": RECOVERY_HTML,
+        Path(ROOT_PROJECT) / "README.md": ROOT_README,
+        Path(ROOT_PROJECT) / "ota_manifest.json": OTA_MANIFEST_SAMPLE,
+        esp / "platformio.ini": PLATFORMIO_INI,
+        esp / "src/main.cpp": MAIN_CPP,
+        esp / "data/central.css": CENTRAL_CSS,
+        esp / "data/skin-garage.css": SKIN_GARAGE_CSS,
+        esp / "data/adapter.js": ADAPTER_JS,
+        esp / "data/index.html": INDEX_HTML,
+        esp / "data/health.html": HEALTH_HTML,
+        esp / "data/dtc.html": DTC_HTML,
+        esp / "data/flash.html": FLASH_HTML,
+        esp / "data/recovery.html": RECOVERY_HTML,
+        and_app / "app/build.gradle": ANDROID_BUILD_GRADLE,
+        and_app / "app/src/main/AndroidManifest.xml": ANDROID_MANIFEST,
+        and_app / "app/src/main/java/com/motorboy/ecutool/MainActivity.kt": ANDROID_MAIN_ACTIVITY,
     }
 
     for path, content in files.items():
@@ -1540,7 +1869,7 @@ def build_project():
         for path in files.keys():
             zf.write(path, arcname=str(path))
 
-    print(f"[SUCCESS] สร้างโครงสร้างโปรเจกต์ '{PROJECT_NAME}/' และแพ็กไฟล์ '{ZIP_NAME}' เรียบร้อยแล้ว!")
+    print(f"[SUCCESS] สร้างโปรเจกต์ '{ROOT_PROJECT}/' (Android 8.0+ พร้อมระบบจุดสังเกตอัจฉริยะ) และแพ็กไฟล์ '{ZIP_NAME}' เรียบร้อยแล้ว!")
 
 if __name__ == "__main__":
-    build_project()
+    build_ecosystem()

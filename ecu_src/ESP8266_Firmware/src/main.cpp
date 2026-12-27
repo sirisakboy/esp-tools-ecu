@@ -1,0 +1,488 @@
+// MotorBoy ECU Ecosystem - ESP8266 firmware
+// Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
+#include <Arduino.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <LittleFS.h>
+#include <Updater.h>
+#include <ArduinoJson.h>
+
+#include "config.h"
+#include "kline.h"
+#include "checksum.h"
+#include "livemap.h"
+#include "ecu_flash.h"
+
+extern "C" uint32_t _FS_start;
+extern "C" uint32_t _FS_end;
+
+static ESP8266WebServer server(80);
+static KLine kline;
+static FlashJob job(kline);
+static live::Data liveData;
+
+void (*FlashJob::hook)() = nullptr;
+
+static bool ecuConnected = false;
+static bool liveOn = false;
+static uint8_t ecuId[16];
+static size_t ecuIdLen = 0;
+static uint32_t rebootAt = 0;
+static uint32_t lastPoll = 0;
+static uint8_t pollTurn = 0;
+static uint8_t failStreak = 0;
+
+static File uploadFile;
+static bool uploadOk = false;
+static String uploadErr;
+static bool otaOk = false;
+static String otaErr;
+static bool otaFs = false;
+
+// ------------------------------------------------------------------ security
+static bool tokenEquals(const String& v) {
+  const char* t = secrets::APP_TOKEN;
+  size_t n = strlen(t);
+  if (v.length() != n) return false;
+  uint8_t d = 0;
+  for (size_t i = 0; i < n; i++) d |= (uint8_t)(v[i] ^ t[i]);
+  return d == 0;
+}
+
+// Every request must carry the app header (or token). Normal browsers do not -> 403.
+static bool authorized() {
+  if (server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"))) return true;
+  if (server.hasHeader("X-MotorBoy-Token") && tokenEquals(server.header("X-MotorBoy-Token"))) return true;
+  if (server.hasArg("token") && tokenEquals(server.arg("token"))) return true;
+  return false;
+}
+
+static void deny() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(403, "text/plain; charset=utf-8", "403 Forbidden");
+}
+
+static void sendJson(JsonDocument& doc, int code = 200) {
+  String out;
+  serializeJson(doc, out);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(code, "application/json; charset=utf-8", out);
+}
+
+static void sendErr(int code, const String& msg) {
+  StaticJsonDocument<256> d;
+  d["ok"] = false;
+  d["error"] = msg;
+  sendJson(d, code);
+}
+
+static void sendOk() {
+  StaticJsonDocument<64> d;
+  d["ok"] = true;
+  sendJson(d);
+}
+
+typedef void (*Handler)();
+static void route(const char* uri, HTTPMethod m, Handler fn) {
+  server.on(uri, m, [fn]() {
+    if (!authorized()) return deny();
+    fn();
+  });
+}
+
+// ------------------------------------------------------------------ helpers
+static const char* mimeOf(const String& p) {
+  if (p.endsWith(".html")) return "text/html; charset=utf-8";
+  if (p.endsWith(".css")) return "text/css; charset=utf-8";
+  if (p.endsWith(".js")) return "application/javascript; charset=utf-8";
+  if (p.endsWith(".json")) return "application/json; charset=utf-8";
+  if (p.endsWith(".svg")) return "image/svg+xml";
+  if (p.endsWith(".png")) return "image/png";
+  if (p.endsWith(".ico")) return "image/x-icon";
+  return "application/octet-stream";
+}
+
+static size_t fileSize(const char* p) {
+  File f = LittleFS.open(p, "r");
+  if (!f) return 0;
+  size_t s = f.size();
+  f.close();
+  return s;
+}
+
+static bool batteryAllowsFlash(String& why) {
+  if (!ecuConnected) { why = "ยังไม่ได้เชื่อมต่อ ECU"; return false; }
+  if (millis() - kline.stats.lastOkMs > 5000) { why = "ไม่มีข้อมูลสดล่าสุดจาก ECU"; return false; }
+  if (!liveData.has[live::BAT]) { why = "ยังไม่ทราบแรงดันแบตเตอรี่"; return false; }
+  if (liveData.val[live::BAT] <= cfg::BAT_CRIT_V) { why = "แบตเตอรี่วิกฤต ห้ามแฟลช"; return false; }
+  return true;
+}
+
+static void serveIdle() { server.handleClient(); }
+
+// ------------------------------------------------------------------ static files
+static void handleStatic() {
+  if (!authorized()) return deny();
+  String p = server.uri();
+  if (p.endsWith("/")) p += "index.html";
+  if (p.indexOf("..") >= 0 || p.endsWith(".bin") || p == cfg::F_MAP) {
+    server.send(404, "text/plain", "Not found");
+    return;
+  }
+  File f = LittleFS.open(p, "r");
+  if (!f || f.isDirectory()) {
+    server.send(404, "text/plain", "Not found");
+    return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.streamFile(f, mimeOf(p));
+  f.close();
+}
+
+// ------------------------------------------------------------------ API
+static void apiStatus() {
+  DynamicJsonDocument d(1024);
+  d["ver"] = MOTORBOY_VERSION;
+  d["uptime"] = millis() / 1000;
+  d["heap"] = ESP.getFreeHeap();
+  d["now"] = millis();
+  JsonObject l = d.createNestedObject("link");
+  l["ecu"] = ecuConnected;
+  l["rtt"] = kline.stats.lastRtt;
+  l["age"] = kline.stats.lastOkMs ? millis() - kline.stats.lastOkMs : 99999;
+  l["ok"] = kline.stats.ok;
+  l["err"] = kline.stats.err;
+  l["live"] = liveOn;
+  char idHex[40] = "";
+  for (size_t i = 0; i < ecuIdLen; i++) sprintf(idHex + i * 2, "%02X", ecuId[i]);
+  l["id"] = idHex;
+  JsonObject j = d.createNestedObject("job");
+  j["kind"] = job.kindName();
+  j["state"] = job.stateName();
+  j["stage"] = job.stage;
+  j["pct"] = job.pct();
+  j["done"] = job.done;
+  j["total"] = job.total;
+  j["msg"] = job.msg;
+  JsonObject f = d.createNestedObject("files");
+  f["upload"] = fileSize(cfg::F_UPLOAD);
+  f["dump"] = fileSize(cfg::F_DUMP);
+  f["backup"] = fileSize(cfg::F_BACKUP);
+  FSInfo fi;
+  LittleFS.info(fi);
+  f["free"] = fi.totalBytes - fi.usedBytes;
+  sendJson(d);
+}
+
+static void apiLive() {
+  DynamicJsonDocument d(1536);
+  uint32_t since = server.arg("since").toInt();
+  d["now"] = millis();
+  d["seq"] = kline.stats.seq;
+  d["rtt"] = kline.stats.lastRtt;
+  d["age"] = kline.stats.lastOkMs ? millis() - kline.stats.lastOkMs : 99999;
+  d["ecu"] = ecuConnected;
+  for (uint8_t i = 0; i < live::N; i++) {
+    if (liveData.has[i]) d[live::KEYS[i]] = liveData.val[i];
+  }
+  Beat b[KLine::RING];
+  uint8_t c = kline.beatsSince(since, b, KLine::RING);
+  JsonArray arr = d.createNestedArray("beats");
+  for (uint8_t i = 0; i < c; i++) {
+    JsonArray x = arr.createNestedArray();
+    x.add(b[i].t);
+    x.add(b[i].rtt);
+  }
+  sendJson(d);
+}
+
+static void apiConnect() {
+  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  liveOn = false;
+  ecuConnected = kline.initEcu(ecuId, ecuIdLen);
+  if (!ecuConnected) return sendErr(503, "ECU ไม่ตอบรับ ตรวจสายและสวิตช์กุญแจ");
+  failStreak = 0;
+  liveOn = true;
+  sendOk();
+}
+
+static void apiLiveMode() {
+  liveOn = server.arg("on") == "1" && ecuConnected;
+  sendOk();
+}
+
+static void apiDtc() {
+  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
+  uint8_t out[64];
+  size_t n = 0;
+  const uint8_t d0[1] = {0x00};
+  bool wasLive = liveOn;
+  liveOn = false;
+  bool ok = kline.request(cfg::CMD_DTC_READ, d0, 1, out, n, 300);
+  liveOn = wasLive;
+  if (!ok || n < 2 || out[0] != cfg::CMD_DTC_READ) return sendErr(502, "อ่าน DTC ไม่สำเร็จ");
+  DynamicJsonDocument doc(768);
+  doc["ok"] = true;
+  JsonArray codes = doc.createNestedArray("codes");
+  for (size_t i = 2; i + 1 < n; i += 2) {
+    if (out[i] == 0) break;
+    JsonObject c = codes.createNestedObject();
+    c["code"] = out[i];
+    c["active"] = out[i + 1] != 0;
+  }
+  sendJson(doc);
+}
+
+static void apiDtcClear() {
+  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
+  uint8_t out[16];
+  size_t n = 0;
+  const uint8_t d0[1] = {0x00};
+  bool wasLive = liveOn;
+  liveOn = false;
+  bool ok = kline.request(cfg::CMD_DTC_CLEAR, d0, 1, out, n, 400);
+  liveOn = wasLive;
+  if (!ok) return sendErr(502, "ลบ DTC ไม่สำเร็จ");
+  sendOk();
+}
+
+static void apiChecksum() {
+  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  String mode = server.arg("mode");
+  String a = server.arg("algo");
+  ck::Algo algo = a == "16" ? ck::SUM16 : (a == "32" ? ck::SUM32 : ck::AUTO);
+  ck::Report r;
+  bool ok = (mode == "fix") ? ck::fix(cfg::F_UPLOAD, algo, r) : ck::analyze(cfg::F_UPLOAD, r);
+  if (!ok || !r.exists) return sendErr(404, "ยังไม่ได้เลือกไฟล์");
+  DynamicJsonDocument d(384);
+  d["ok"] = true;
+  d["size"] = r.size;
+  d["sizeKB"] = r.size / 1024;
+  d["sizeOk"] = r.sizeOk;
+  d["valid"] = r.valid;
+  d["valid16"] = r.valid16;
+  d["valid32"] = r.valid32;
+  d["algo"] = r.algo == ck::SUM32 ? "SUM32" : (r.algo == ck::SUM16 ? "SUM16" : "none");
+  d["fixed"] = r.fixed;
+  d["stored"] = r.stored;
+  sendJson(d);
+}
+
+static void apiDumpStart() {
+  String err;
+  if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
+  liveOn = false;
+  if (!job.startDump(err)) return sendErr(409, err);
+  sendOk();
+}
+
+static void apiFlashStart() {
+  String err;
+  bool rec = server.arg("recovery") == "1";
+  if (!batteryAllowsFlash(err)) return sendErr(412, err);
+  liveOn = false;
+  if (!job.startFlash(rec, err)) return sendErr(409, err);
+  sendOk();
+}
+
+static void apiAbort() {
+  job.abort();
+  sendOk();
+}
+
+static void apiDownload() {
+  String w = server.arg("f");
+  const char* p = w == "dump" ? cfg::F_DUMP : (w == "backup" ? cfg::F_BACKUP : (w == "upload" ? cfg::F_UPLOAD : nullptr));
+  if (!p) return sendErr(400, "ไม่รู้จักไฟล์");
+  File f = LittleFS.open(p, "r");
+  if (!f) return sendErr(404, "ไม่พบไฟล์");
+  String name = String("motorboy_") + w + ".bin";
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
+  server.sendHeader("Cache-Control", "no-store");
+  server.streamFile(f, "application/octet-stream");
+  f.close();
+}
+
+static void apiMapGet() {
+  DynamicJsonDocument d(1536);
+  liveData.toJson(d.to<JsonObject>());
+  sendJson(d);
+}
+
+static void apiMapSet() {
+  DynamicJsonDocument d(1536);
+  if (deserializeJson(d, server.arg("plain")) != DeserializationError::Ok) return sendErr(400, "JSON ไม่ถูกต้อง");
+  liveData.apply(d.as<JsonObjectConst>());
+  if (!liveData.save()) return sendErr(500, "บันทึกไม่สำเร็จ");
+  sendOk();
+}
+
+// BIN upload (multipart) -> /upload.bin
+static void uploadDone() {
+  if (!authorized()) return deny();
+  if (!uploadOk) return sendErr(400, uploadErr.length() ? uploadErr : "อัปโหลดล้มเหลว");
+  DynamicJsonDocument d(192);
+  d["ok"] = true;
+  d["size"] = fileSize(cfg::F_UPLOAD);
+  d["sizeKB"] = fileSize(cfg::F_UPLOAD) / 1024;
+  sendJson(d);
+}
+
+static void uploadData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    uploadOk = false;
+    uploadErr = "";
+    if (!authorized()) { uploadErr = "forbidden"; return; }
+    if (job.busy()) { uploadErr = "กำลังทำงานแฟลชอยู่"; return; }
+    uploadFile = LittleFS.open(cfg::F_UPLOAD, "w");
+    if (!uploadFile) uploadErr = "เปิดไฟล์ไม่ได้";
+    else uploadOk = true;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (uploadOk && uploadFile) {
+      if (uploadFile.write(up.buf, up.currentSize) != up.currentSize) {
+        uploadOk = false;
+        uploadErr = "พื้นที่ไม่พอ";
+      }
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (uploadFile) uploadFile.close();
+    if (uploadOk && !ck::sizeSupported(fileSize(cfg::F_UPLOAD))) {
+      uploadOk = false;
+      uploadErr = "ขนาดไฟล์ไม่รองรับ (รองรับ 32/48/64/96/128/192/256/384 KB)";
+      LittleFS.remove(cfg::F_UPLOAD);
+    }
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (uploadFile) uploadFile.close();
+    LittleFS.remove(cfg::F_UPLOAD);
+    uploadOk = false;
+  }
+}
+
+// ------------------------------------------------------------------ OTA (/update)
+// multipart field name "firmware" -> sketch, "filesystem" -> LittleFS image
+static void otaDone() {
+  if (!authorized()) return deny();
+  bool ok = otaOk && !Update.hasError();
+  if (ok) {
+    StaticJsonDocument<96> d;
+    d["ok"] = true;
+    d["target"] = otaFs ? "filesystem" : "firmware";
+    d["reboot"] = true;
+    sendJson(d);
+    rebootAt = millis() + 900;
+  } else {
+    sendErr(500, otaErr.length() ? otaErr : String("OTA ล้มเหลว"));
+    if (!otaFs) rebootAt = 0;
+  }
+}
+
+static void otaData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaOk = false;
+    otaErr = "";
+    if (!authorized()) { otaErr = "forbidden"; return; }
+    if (job.busy()) { otaErr = "กำลังทำงานแฟลชอยู่"; return; }
+    otaFs = (up.name == "filesystem");
+    Update.runAsync(true);
+    bool begun;
+    if (otaFs) {
+      size_t fsSize = (size_t)&_FS_end - (size_t)&_FS_start;
+      LittleFS.end();
+      begun = Update.begin(fsSize, U_FS);
+    } else {
+      size_t maxSketch = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+      begun = Update.begin(maxSketch, U_FLASH);
+    }
+    if (!begun) otaErr = Update.getErrorString();
+    else otaOk = true;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (otaOk && Update.write(up.buf, up.currentSize) != up.currentSize) {
+      otaOk = false;
+      otaErr = Update.getErrorString();
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (otaOk && !Update.end(true)) {
+      otaOk = false;
+      otaErr = Update.getErrorString();
+    }
+    if (!otaOk && otaFs) rebootAt = millis() + 900;  // FS was unmounted: restart to recover
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.end();
+    otaOk = false;
+    otaErr = "aborted";
+    if (otaFs) rebootAt = millis() + 900;
+  }
+}
+
+// ------------------------------------------------------------------ live polling
+static void livePoll() {
+  if (!ecuConnected || !liveOn) return;
+  uint32_t now = millis();
+  if (now - lastPoll < 110) return;
+  lastPoll = now;
+  uint8_t tbl = (pollTurn++ & 1) ? cfg::TABLE_O2_IGN : cfg::TABLE_ENGINE;
+  uint8_t buf[96];
+  size_t n = 0;
+  if (kline.readTable(tbl, buf, n)) {
+    liveData.decode(tbl, buf, n);
+    failStreak = 0;
+  } else if (++failStreak >= 8) {
+    ecuConnected = false;
+    liveOn = false;
+  }
+}
+
+// ------------------------------------------------------------------ setup / loop
+static void setupWifi() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  WiFi.softAP(secrets::WIFI_SSID, secrets::WIFI_PASS, cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+}
+
+void setup() {
+  Serial1.begin(115200);  // debug on GPIO2 (UART0 is used by K-Line)
+  Serial1.printf("\nMotorBoy ECU %s\n", MOTORBOY_VERSION);
+  if (!LittleFS.begin()) {
+    LittleFS.format();
+    LittleFS.begin();
+  }
+  liveData.load();
+  setupWifi();
+  kline.begin();
+  FlashJob::hook = serveIdle;
+
+  server.collectHeaders("X-MotorBoy-App", "X-MotorBoy-Token");
+
+  route("/api/status", HTTP_GET, apiStatus);
+  route("/api/live", HTTP_GET, apiLive);
+  route("/api/connect", HTTP_POST, apiConnect);
+  route("/api/livemode", HTTP_POST, apiLiveMode);
+  route("/api/dtc", HTTP_GET, apiDtc);
+  route("/api/dtc/clear", HTTP_POST, apiDtcClear);
+  route("/api/checksum", HTTP_POST, apiChecksum);
+  route("/api/dump/start", HTTP_POST, apiDumpStart);
+  route("/api/flash/start", HTTP_POST, apiFlashStart);
+  route("/api/abort", HTTP_POST, apiAbort);
+  route("/api/download", HTTP_GET, apiDownload);
+  route("/api/map", HTTP_GET, apiMapGet);
+  route("/api/map", HTTP_POST, apiMapSet);
+  server.on("/api/upload", HTTP_POST, uploadDone, uploadData);
+  server.on("/update", HTTP_POST, otaDone, otaData);
+  server.onNotFound(handleStatic);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  job.step();
+  if (!job.busy()) livePoll();
+  if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
+    delay(50);
+    ESP.restart();
+  }
+}

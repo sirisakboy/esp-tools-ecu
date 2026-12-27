@@ -1,0 +1,23 @@
+import os, sys
+SRC = "ecu_src"
+tpl = open("gen/builder_template.py", encoding="utf-8").read()
+entries = []
+for base, dirs, files in os.walk(SRC):
+    dirs.sort()
+    for n in sorted(files):
+        full = os.path.join(base, n)
+        rel = os.path.relpath(full, SRC).replace(os.sep, "/")
+        text = open(full, encoding="utf-8").read()
+        if "'''" in text:
+            sys.exit("triple quote in " + rel)
+        if "\r" in text:
+            sys.exit("CR in " + rel)
+        if text.endswith("\\") or text.endswith("\\\n") and False:
+            sys.exit("trailing backslash in " + rel)
+        entries.append((rel, text))
+body = []
+for rel, text in entries:
+    body.append("    %r: r'''%s''',\n" % (rel, text))
+out = tpl.replace("#@@FILES@@\n", "".join(body))
+open("build_motorboy_ecu.py", "w", encoding="utf-8").write(out)
+print(len(entries), "files embedded")
