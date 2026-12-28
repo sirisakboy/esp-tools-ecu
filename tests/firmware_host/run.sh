@@ -16,7 +16,7 @@ if [[ "${1:-}" == "--orig" ]]; then
   done
   INC="$OUT/inc"; DEFS=""; SCEN="A B C D E F"  # G-I test the resume/abort API that the original headers lack
 else
-  DEFS="-DHAS_H2 -DHAS_RESUME"; SCEN="A B C D E F G H I"
+  DEFS="-DHAS_H2 -DHAS_RESUME"; SCEN="A B C D E F G H I J"
 fi
 g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall \
   -Wno-unused-function -I"$HERE/mock" -I"$INC" $DEFS -DMOTORBOY_VERSION='"test"' \

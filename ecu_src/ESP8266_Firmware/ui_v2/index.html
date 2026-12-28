@@ -263,6 +263,7 @@ button{font:inherit;color:inherit}
       <div class="row"><div class="lbl">PROGRESS</div><div class="mono" id="pct">0%</div></div>
       <div class="stripe"><i id="pbar"></i></div>
       <div class="desc" id="stage">พร้อม</div>
+      <div class="desc mono" id="mode-txt" style="font-size:.72rem">โหมดกล่อง: —</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
@@ -391,10 +392,14 @@ const DEMO = (() => {
     name: 'demo',
     init: () => '',
     hasToken: () => true,
-    status: () => wait(80, {
-      link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
-      job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
-    }),
+    status: () => wait(80, (() => {
+      const mode = (job.state === 'running') ? ((job.kind === 'dump' || job.stage === 'info' || job.stage === 'backup') ? 'reading' : 'flash_session') : 'idle';
+      return {
+        link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
+        job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
+        mode, allowed: boxAllowedList(mode),
+      };
+    })()),
     live: () => wait(40, (() => {
       const t = (Date.now() - t0) / 1000;
       const rpm = 1100 + 5200 * (0.5 + 0.5 * Math.sin(t / 2.4)) + 140 * Math.sin(t * 7);
@@ -448,6 +453,29 @@ const S = {
   fileName: '', fileSize: 0, fileLoaded: false,
 };
 const LOCK_V = 12.2;
+
+// Box mode table. C++ copy: include/box_mode.h (authoritative). In live mode the UI uses the list the firmware
+// sends in /api/status.allowed. This JS copy is used only by the demo simulator. Keep rows and columns in sync.
+// Columns: idle, reading, flash_session, write_failed, stuck, ota.
+const BOX_MODES = ['idle', 'reading', 'flash_session', 'write_failed', 'stuck', 'ota'];
+const BOX_TABLE = {
+  status: [1, 1, 1, 1, 1, 1], map_get: [1, 1, 1, 1, 1, 1],
+  connect: [1, 0, 0, 0, 1, 0], live: [1, 0, 0, 0, 0, 0],
+  dtc_read: [1, 0, 0, 0, 0, 0], dtc_clear: [1, 0, 0, 0, 0, 0],
+  checksum: [1, 1, 0, 1, 1, 0], checksum_fix: [1, 0, 0, 0, 0, 0],
+  upload: [1, 0, 0, 0, 0, 0], map_set: [1, 0, 0, 0, 0, 0],
+  dump_start: [1, 0, 0, 0, 0, 0], flash_start: [1, 0, 0, 0, 0, 0],
+  flash_resume: [0, 0, 0, 1, 0, 0], abort: [0, 1, 0, 0, 0, 0],
+  dismiss: [1, 0, 0, 0, 0, 0], download: [1, 0, 0, 1, 1, 0], ota: [1, 0, 0, 0, 0, 0],
+};
+function boxAllowedList(mode) {
+  const col = BOX_MODES.indexOf(mode);
+  return Object.keys(BOX_TABLE).filter(c => BOX_TABLE[c][col] === 1);
+}
+const BOX_MODE_TXT = {
+  idle: 'พร้อม', reading: 'กำลังอ่าน ECU (ยกเลิกได้)', flash_session: 'กำลังแฟลช ECU (ห้ามสั่งอื่น)',
+  write_failed: 'เขียนล้มกลางทาง (ทำต่อได้)', stuck: 'ECU อาจค้าง (ห้ามสั่งอื่น)', ota: 'กำลังอัปเดตเฟิร์มแวร์',
+};
 const GAUGE_LEN = 408.4;
 const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
 
@@ -537,6 +565,10 @@ function batterySafe() { const v = batteryV(); return v != null && v >= LOCK_V; 
 function jobRunning() { return S.status && S.status.job && S.status.job.state === 'running'; }
 
 function updateSafety() {
+  // The box decides which commands are allowed now (status.allowed). No status yet = nothing is allowed.
+  const can = (c) => !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes(c));
+  const mt = S.status && S.status.mode;
+  $('mode-txt').textContent = 'โหมดกล่อง: ' + (mt ? (BOX_MODE_TXT[mt] || mt) : 'ยังไม่ทราบ (ไม่มีสถานะจากกล่อง)');
   const v = batteryV();
   const safe = batterySafe();
   $('safe-card').classList.toggle('lock', !safe);
@@ -546,28 +578,29 @@ function updateSafety() {
   const fi = S.fileInfo;
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
-  $('btn-write').disabled = !ready || WRITE_LOCKED;
+  $('btn-write').disabled = !ready || WRITE_LOCKED || !can('flash_start');
   // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
   const jb = (S.status && S.status.job) || {};
   const canResume = !!jb.resumable && jb.state !== 'running';
   $('btn-resume').classList.toggle('hide', !canResume);
-  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe || !can('flash_resume');
   const finished = ['done', 'failed', 'aborted'].includes(jb.state);
   $('btn-dismiss').classList.toggle('hide', !finished || canResume);
-  $('btn-dismiss').disabled = busy;
-  $('btn-read-ecu').disabled = !(S.connected && !busy);
-  $('btn-read').disabled = !S.connected || busy;
-  $('file').disabled = busy;
+  $('btn-dismiss').disabled = busy || !can('dismiss');
+  $('btn-read-ecu').disabled = !(S.connected && !busy && can('dump_start'));
+  $('btn-read').disabled = !(S.connected && !busy && can('dtc_read'));
+  $('file').disabled = busy || !can('upload');
   // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
   const files = (S.status && S.status.files) || {};
-  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0);
-  $('btn-save-dump').disabled = !(files.dump > 0 && !busy);
-  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy);
-  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy);
+  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0 && can('flash_start'));
+  $('btn-save-dump').disabled = !(files.dump > 0 && !busy && can('download'));
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy && can('download'));
+  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy && can('dtc_clear'));
+  $('btn-scan').disabled = busy || !!scanTimer || !can('live');
   const fi2 = S.fileInfo;
-  $('btn-ck').disabled = !S.fileLoaded || busy;
+  $('btn-ck').disabled = !S.fileLoaded || busy || !can('checksum');
   $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
-  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy;
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy || !can('checksum_fix');
 }
 
 function renderFile(name, size, info) {
@@ -592,7 +625,7 @@ function renderJob(job) {
     ['enter', 'erase', 'write', 'verify', 'finish'].includes(job.stage);
   const abortBtn = $('btn-abort');
   abortBtn.classList.toggle('hide', job.state !== 'running');
-  abortBtn.disabled = critical;
+  abortBtn.disabled = critical || !(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('abort'));
   abortBtn.textContent = critical ? 'ยกเลิกไม่ได้ (กำลังเขียน ECU)' : 'ABORT';
   const key = job.kind + ':' + job.state + ':' + job.msg;
   if (key !== S.lastJob && job.state !== 'idle') {
@@ -954,7 +987,10 @@ function init() {
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
-  $('pill').addEventListener('click', () => { if (!S.connected && !jobRunning() && !(S.cmdBusy > 0)) connectEcu(); });
+  $('pill').addEventListener('click', () => {
+    const canConnect = !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('connect'));
+    if (!S.connected && canConnect && !jobRunning() && !(S.cmdBusy > 0)) connectEcu();
+  });
 
   $('btn-read').addEventListener('click', async () => {
     try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}

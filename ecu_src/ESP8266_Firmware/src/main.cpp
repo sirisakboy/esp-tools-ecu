@@ -15,6 +15,7 @@
 #include "checksum.h"
 #include "livemap.h"
 #include "ecu_flash.h"
+#include "box_mode.h"
 #include "provision.h"
 
 extern "C" uint32_t _FS_start;
@@ -52,6 +53,7 @@ static File uploadFile;
 static bool uploadOk = false;
 static String uploadErr;
 static bool otaOk = false;
+static bool otaActive = false;  // between the start and the end of a /update upload (box mode Ota)
 static String otaErr;
 static bool otaFs = false;
 
@@ -82,6 +84,17 @@ static void sendJson(JsonDocument& doc, int code = 200) {
   serializeJson(doc, out);
   server.sendHeader("Cache-Control", "no-store");
   server.send(code, "application/json; charset=utf-8", out);
+}
+
+static void sendErr(int code, const String& msg);
+
+// Every command handler asks the box mode table first (include/box_mode.h, docs/BOX_MODES.md).
+static box::Mode boxMode() { return box::modeOf(job, otaActive); }
+static bool gate(box::Cmd c) {
+  box::Mode m = boxMode();
+  if (box::allowed(m, c)) return true;
+  sendErr(409, box::reason(m, c));
+  return false;
 }
 
 static void sendErr(int code, const String& msg) {
@@ -166,7 +179,7 @@ static void handleStatic() {
 
 // ------------------------------------------------------------------ API
 static void apiStatus() {
-  DynamicJsonDocument d(1024);
+  DynamicJsonDocument d(1536);
   d["ver"] = MOTORBOY_VERSION;
   d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
@@ -182,6 +195,11 @@ static void apiStatus() {
   char idHex[40] = "";
   for (size_t i = 0; i < ecuIdLen; i++) sprintf(idHex + i * 2, "%02X", ecuId[i]);
   l["id"] = idHex;
+  box::Mode bm = boxMode();
+  d["mode"] = box::modeName(bm);
+  JsonArray al = d.createNestedArray("allowed");
+  for (uint8_t c = 0; c < box::CMD_COUNT; c++)
+    if (box::allowed(bm, (box::Cmd)c)) al.add(box::cmdName((box::Cmd)c));
   JsonObject j = d.createNestedObject("job");
   j["kind"] = job.kindName();
   j["state"] = job.stateName();
@@ -225,7 +243,7 @@ static void apiLive() {
 }
 
 static void apiConnect() {
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::Connect)) return;
   liveOn = false;
 #ifdef MB_DEMO
   ecuConnected = true;
@@ -239,7 +257,9 @@ static void apiConnect() {
 }
 
 static void apiLiveMode() {
-  liveOn = server.arg("on") == "1" && ecuConnected;
+  if (server.arg("on") != "1") { liveOn = false; return sendOk(); }  // turning live off is always safe
+  if (!gate(box::Cmd::Live)) return;
+  liveOn = ecuConnected;
   sendOk();
 }
 
@@ -247,7 +267,7 @@ static void apiDtc() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::DtcRead)) return;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[64];
   size_t n = 0;
@@ -273,7 +293,7 @@ static void apiDtcClear() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::DtcClear)) return;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[16];
   size_t n = 0;
@@ -287,8 +307,8 @@ static void apiDtcClear() {
 }
 
 static void apiChecksum() {
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   String mode = server.arg("mode");
+  if (!gate(mode == "fix" ? box::Cmd::ChecksumFix : box::Cmd::Checksum)) return;
   String a = server.arg("algo");
   ck::Algo algo = a == "16" ? ck::SUM16 : (a == "32" ? ck::SUM32 : ck::AUTO);
   ck::Report r;
@@ -312,6 +332,7 @@ static void apiDumpStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::DumpStart)) return;
   String err;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   liveOn = false;
@@ -323,6 +344,7 @@ static void apiFlashStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::FlashStart)) return;
   if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   bool rec = server.arg("recovery") == "1";
@@ -337,6 +359,7 @@ static void apiFlashResume() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::FlashResume)) return;
   if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -347,18 +370,21 @@ static void apiFlashResume() {
 
 // Clears a finished job from the status. Does not touch the ECU; a resumable write stays resumable.
 static void apiJobDismiss() {
+  if (!gate(box::Cmd::Dismiss)) return;
   String err;
   if (!job.dismiss(err)) return sendErr(409, err);
   sendOk();
 }
 
 static void apiAbort() {
+  if (!gate(box::Cmd::Abort)) return;
   if (!job.abort())
     return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
   sendOk();
 }
 
 static void apiDownload() {
+  if (!gate(box::Cmd::Download)) return;
   String w = server.arg("f");
   const char* p = w == "dump" ? cfg::F_DUMP : (w == "backup" ? cfg::F_BACKUP : (w == "upload" ? cfg::F_UPLOAD : nullptr));
   if (!p) return sendErr(400, "ไม่รู้จักไฟล์");
@@ -378,6 +404,7 @@ static void apiMapGet() {
 }
 
 static void apiMapSet() {
+  if (!gate(box::Cmd::MapSet)) return;
   DynamicJsonDocument d(1536);
   if (deserializeJson(d, server.arg("plain")) != DeserializationError::Ok) return sendErr(400, "JSON ไม่ถูกต้อง");
   liveData.apply(d.as<JsonObjectConst>());
@@ -402,7 +429,7 @@ static void uploadData() {
     uploadOk = false;
     uploadErr = "";
     if (!authorized()) { uploadErr = "forbidden"; return; }
-    if (job.busy()) { uploadErr = "กำลังทำงานแฟลชอยู่"; return; }
+    if (!box::allowed(boxMode(), box::Cmd::Upload)) { uploadErr = box::reason(boxMode(), box::Cmd::Upload); return; }
     uploadFile = LittleFS.open(cfg::F_UPLOAD, "w");
     if (!uploadFile) uploadErr = "เปิดไฟล์ไม่ได้";
     else uploadOk = true;
@@ -430,6 +457,7 @@ static void uploadData() {
 // ------------------------------------------------------------------ OTA (/update)
 // multipart field name "firmware" -> sketch, "filesystem" -> LittleFS image
 static void otaDone() {
+  otaActive = false;
   if (!authorized()) return deny();
   bool ok = otaOk && !Update.hasError();
   if (ok) {
@@ -451,7 +479,8 @@ static void otaData() {
     otaOk = false;
     otaErr = "";
     if (!authorized()) { otaErr = "forbidden"; return; }
-    if (job.busy()) { otaErr = "กำลังทำงานแฟลชอยู่"; return; }
+    if (!box::allowed(boxMode(), box::Cmd::Ota)) { otaErr = box::reason(boxMode(), box::Cmd::Ota); return; }
+    otaActive = true;  // cleared in otaDone (also after an aborted upload)
     otaFs = (up.name == "filesystem");
     Update.runAsync(true);
     bool begun;
@@ -477,6 +506,7 @@ static void otaData() {
     }
     if (!otaOk && otaFs) rebootAt = millis() + 900;  // FS was unmounted: restart to recover
   } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaActive = false;
     Update.end();
     otaOk = false;
     otaErr = "aborted";

@@ -2087,6 +2087,7 @@ button{font:inherit;color:inherit}
       <div class="row"><div class="lbl">PROGRESS</div><div class="mono" id="pct">0%</div></div>
       <div class="stripe"><i id="pbar"></i></div>
       <div class="desc" id="stage">พร้อม</div>
+      <div class="desc mono" id="mode-txt" style="font-size:.72rem">โหมดกล่อง: —</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
@@ -2215,10 +2216,14 @@ const DEMO = (() => {
     name: 'demo',
     init: () => '',
     hasToken: () => true,
-    status: () => wait(80, {
-      link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
-      job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
-    }),
+    status: () => wait(80, (() => {
+      const mode = (job.state === 'running') ? ((job.kind === 'dump' || job.stage === 'info' || job.stage === 'backup') ? 'reading' : 'flash_session') : 'idle';
+      return {
+        link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
+        job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
+        mode, allowed: boxAllowedList(mode),
+      };
+    })()),
     live: () => wait(40, (() => {
       const t = (Date.now() - t0) / 1000;
       const rpm = 1100 + 5200 * (0.5 + 0.5 * Math.sin(t / 2.4)) + 140 * Math.sin(t * 7);
@@ -2272,6 +2277,29 @@ const S = {
   fileName: '', fileSize: 0, fileLoaded: false,
 };
 const LOCK_V = 12.2;
+
+// Box mode table. C++ copy: include/box_mode.h (authoritative). In live mode the UI uses the list the firmware
+// sends in /api/status.allowed. This JS copy is used only by the demo simulator. Keep rows and columns in sync.
+// Columns: idle, reading, flash_session, write_failed, stuck, ota.
+const BOX_MODES = ['idle', 'reading', 'flash_session', 'write_failed', 'stuck', 'ota'];
+const BOX_TABLE = {
+  status: [1, 1, 1, 1, 1, 1], map_get: [1, 1, 1, 1, 1, 1],
+  connect: [1, 0, 0, 0, 1, 0], live: [1, 0, 0, 0, 0, 0],
+  dtc_read: [1, 0, 0, 0, 0, 0], dtc_clear: [1, 0, 0, 0, 0, 0],
+  checksum: [1, 1, 0, 1, 1, 0], checksum_fix: [1, 0, 0, 0, 0, 0],
+  upload: [1, 0, 0, 0, 0, 0], map_set: [1, 0, 0, 0, 0, 0],
+  dump_start: [1, 0, 0, 0, 0, 0], flash_start: [1, 0, 0, 0, 0, 0],
+  flash_resume: [0, 0, 0, 1, 0, 0], abort: [0, 1, 0, 0, 0, 0],
+  dismiss: [1, 0, 0, 0, 0, 0], download: [1, 0, 0, 1, 1, 0], ota: [1, 0, 0, 0, 0, 0],
+};
+function boxAllowedList(mode) {
+  const col = BOX_MODES.indexOf(mode);
+  return Object.keys(BOX_TABLE).filter(c => BOX_TABLE[c][col] === 1);
+}
+const BOX_MODE_TXT = {
+  idle: 'พร้อม', reading: 'กำลังอ่าน ECU (ยกเลิกได้)', flash_session: 'กำลังแฟลช ECU (ห้ามสั่งอื่น)',
+  write_failed: 'เขียนล้มกลางทาง (ทำต่อได้)', stuck: 'ECU อาจค้าง (ห้ามสั่งอื่น)', ota: 'กำลังอัปเดตเฟิร์มแวร์',
+};
 const GAUGE_LEN = 408.4;
 const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
 
@@ -2361,6 +2389,10 @@ function batterySafe() { const v = batteryV(); return v != null && v >= LOCK_V; 
 function jobRunning() { return S.status && S.status.job && S.status.job.state === 'running'; }
 
 function updateSafety() {
+  // The box decides which commands are allowed now (status.allowed). No status yet = nothing is allowed.
+  const can = (c) => !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes(c));
+  const mt = S.status && S.status.mode;
+  $('mode-txt').textContent = 'โหมดกล่อง: ' + (mt ? (BOX_MODE_TXT[mt] || mt) : 'ยังไม่ทราบ (ไม่มีสถานะจากกล่อง)');
   const v = batteryV();
   const safe = batterySafe();
   $('safe-card').classList.toggle('lock', !safe);
@@ -2370,28 +2402,29 @@ function updateSafety() {
   const fi = S.fileInfo;
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
-  $('btn-write').disabled = !ready || WRITE_LOCKED;
+  $('btn-write').disabled = !ready || WRITE_LOCKED || !can('flash_start');
   // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
   const jb = (S.status && S.status.job) || {};
   const canResume = !!jb.resumable && jb.state !== 'running';
   $('btn-resume').classList.toggle('hide', !canResume);
-  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe || !can('flash_resume');
   const finished = ['done', 'failed', 'aborted'].includes(jb.state);
   $('btn-dismiss').classList.toggle('hide', !finished || canResume);
-  $('btn-dismiss').disabled = busy;
-  $('btn-read-ecu').disabled = !(S.connected && !busy);
-  $('btn-read').disabled = !S.connected || busy;
-  $('file').disabled = busy;
+  $('btn-dismiss').disabled = busy || !can('dismiss');
+  $('btn-read-ecu').disabled = !(S.connected && !busy && can('dump_start'));
+  $('btn-read').disabled = !(S.connected && !busy && can('dtc_read'));
+  $('file').disabled = busy || !can('upload');
   // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
   const files = (S.status && S.status.files) || {};
-  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0);
-  $('btn-save-dump').disabled = !(files.dump > 0 && !busy);
-  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy);
-  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy);
+  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0 && can('flash_start'));
+  $('btn-save-dump').disabled = !(files.dump > 0 && !busy && can('download'));
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy && can('download'));
+  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy && can('dtc_clear'));
+  $('btn-scan').disabled = busy || !!scanTimer || !can('live');
   const fi2 = S.fileInfo;
-  $('btn-ck').disabled = !S.fileLoaded || busy;
+  $('btn-ck').disabled = !S.fileLoaded || busy || !can('checksum');
   $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
-  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy;
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy || !can('checksum_fix');
 }
 
 function renderFile(name, size, info) {
@@ -2416,7 +2449,7 @@ function renderJob(job) {
     ['enter', 'erase', 'write', 'verify', 'finish'].includes(job.stage);
   const abortBtn = $('btn-abort');
   abortBtn.classList.toggle('hide', job.state !== 'running');
-  abortBtn.disabled = critical;
+  abortBtn.disabled = critical || !(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('abort'));
   abortBtn.textContent = critical ? 'ยกเลิกไม่ได้ (กำลังเขียน ECU)' : 'ABORT';
   const key = job.kind + ':' + job.state + ':' + job.msg;
   if (key !== S.lastJob && job.state !== 'idle') {
@@ -2778,7 +2811,10 @@ function init() {
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
-  $('pill').addEventListener('click', () => { if (!S.connected && !jobRunning() && !(S.cmdBusy > 0)) connectEcu(); });
+  $('pill').addEventListener('click', () => {
+    const canConnect = !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('connect'));
+    if (!S.connected && canConnect && !jobRunning() && !(S.cmdBusy > 0)) connectEcu();
+  });
 
   $('btn-read').addEventListener('click', async () => {
     try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}
@@ -2884,6 +2920,138 @@ document.addEventListener('DOMContentLoaded', init);
 </script>
 </body>
 </html>
+''',
+    'ESP8266_Firmware/include/box_mode.h': r'''#pragma once
+// Box modes and the command table. This file is the single source of truth in firmware.
+// The spec for people is docs/BOX_MODES.md. Change both together; tests/firmware_host (scenario J) checks the table.
+//
+// Every command handler asks gate(cmd) first. If the current mode does not allow the command, the box
+// answers 409 with the reason. The status JSON publishes "mode" and "allowed" so the UI uses the same rules.
+#include "ecu_flash.h"
+
+namespace box {
+
+enum class Mode : uint8_t {
+  Idle,          // no job running; ECU link may be up or down
+  Reading,       // dump, or flash Info/Backup: only reads the ECU. Not in flash mode yet.
+  FlashSession,  // flash Enter..Finish: the ECU is (or may be) in flash mode. Critical, never interrupt.
+  WriteFailed,   // a write failed after the erase at a known block. Resume is possible.
+  Stuck,         // failed after the erase and resume is not possible (erase, verify, or resume state lost).
+  Ota,           // firmware upload (/update) in progress. The box reboots at the end.
+};
+
+enum class Cmd : uint8_t {
+  Status,       // GET /api/status (always allowed)
+  MapGet,       // GET /api/map (always allowed, read only)
+  Connect,      // POST /api/connect (probe the ECU)
+  Live,         // POST /api/livemode?on=1 (turning live OFF is always allowed)
+  DtcRead,      // GET /api/dtc
+  DtcClear,     // POST /api/dtc/clear
+  Checksum,     // POST /api/checksum?mode=analyze (read only)
+  ChecksumFix,  // POST /api/checksum?mode=fix (changes the upload file)
+  Upload,       // POST /api/upload (replaces the upload file)
+  MapSet,       // POST /api/map (changes the saved map)
+  DumpStart,    // POST /api/dump/start
+  FlashStart,   // POST /api/flash/start (also recovery=1). Handler gates still apply: write gate, battery, file, link.
+  FlashResume,  // POST /api/flash/resume
+  Abort,        // POST /api/abort
+  Dismiss,      // POST /api/job/dismiss
+  Download,     // GET /api/download (read only)
+  Ota,          // POST /update (reboots the box)
+};
+
+constexpr size_t CMD_COUNT = 17;
+
+// The mode of the box, from the job state and the OTA flag.
+inline Mode modeOf(const FlashJob& j, bool ota) {
+  if (ota) return Mode::Ota;
+  if (j.busy()) return j.readingPhase() ? Mode::Reading : Mode::FlashSession;
+  if (j.resumable()) return Mode::WriteFailed;
+  if (j.state == JobState::Failed && j.erased()) return Mode::Stuck;
+  return Mode::Idle;
+}
+
+inline const char* modeName(Mode m) {
+  switch (m) {
+    case Mode::Idle: return "idle";
+    case Mode::Reading: return "reading";
+    case Mode::FlashSession: return "flash_session";
+    case Mode::WriteFailed: return "write_failed";
+    case Mode::Stuck: return "stuck";
+    case Mode::Ota: return "ota";
+  }
+  return "?";
+}
+
+inline const char* cmdName(Cmd c) {
+  switch (c) {
+    case Cmd::Status: return "status";
+    case Cmd::MapGet: return "map_get";
+    case Cmd::Connect: return "connect";
+    case Cmd::Live: return "live";
+    case Cmd::DtcRead: return "dtc_read";
+    case Cmd::DtcClear: return "dtc_clear";
+    case Cmd::Checksum: return "checksum";
+    case Cmd::ChecksumFix: return "checksum_fix";
+    case Cmd::Upload: return "upload";
+    case Cmd::MapSet: return "map_set";
+    case Cmd::DumpStart: return "dump_start";
+    case Cmd::FlashStart: return "flash_start";
+    case Cmd::FlashResume: return "flash_resume";
+    case Cmd::Abort: return "abort";
+    case Cmd::Dismiss: return "dismiss";
+    case Cmd::Download: return "download";
+    case Cmd::Ota: return "ota";
+  }
+  return "?";
+}
+
+// THE TABLE. Read it row by row; the mode columns are in the order Idle, Reading, FlashSession, WriteFailed, Stuck, Ota.
+inline bool allowed(Mode m, Cmd c) {
+  switch (c) {
+    case Cmd::Status:      return true;
+    case Cmd::MapGet:      return true;
+    case Cmd::Connect:     return m == Mode::Idle || m == Mode::Stuck;
+    case Cmd::Live:        return m == Mode::Idle;
+    case Cmd::DtcRead:     return m == Mode::Idle;
+    case Cmd::DtcClear:    return m == Mode::Idle;
+    case Cmd::Checksum:    return m == Mode::Idle || m == Mode::Reading || m == Mode::WriteFailed || m == Mode::Stuck;
+    case Cmd::ChecksumFix: return m == Mode::Idle;
+    case Cmd::Upload:      return m == Mode::Idle;
+    case Cmd::MapSet:      return m == Mode::Idle;
+    case Cmd::DumpStart:   return m == Mode::Idle;
+    case Cmd::FlashStart:  return m == Mode::Idle;
+    case Cmd::FlashResume: return m == Mode::WriteFailed;
+    case Cmd::Abort:       return m == Mode::Reading;
+    case Cmd::Dismiss:     return m == Mode::Idle;
+    case Cmd::Download:    return m == Mode::Idle || m == Mode::WriteFailed || m == Mode::Stuck;
+    case Cmd::Ota:         return m == Mode::Idle;
+  }
+  return false;
+}
+
+// Why a command is refused, in Thai, for the user.
+inline const char* reason(Mode m, Cmd c) {
+  switch (m) {
+    case Mode::Reading:
+      return "กำลังอ่าน ECU อยู่ ทำได้เฉพาะยกเลิก";
+    case Mode::FlashSession:
+      return "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจ ECU ห้ามสั่งอื่น รอให้จบงาน (ห้ามปิดกุญแจ)";
+    case Mode::WriteFailed:
+      return "การเขียนล้มกลางทาง: ทำได้เฉพาะ 'ทำต่อจากจุดที่ล้ม' หรือดาวน์โหลดไฟล์ ห้ามเริ่มใหม่หรือเปลี่ยนไฟล์";
+    case Mode::Stuck:
+      return "ECU อาจอยู่ในสภาพไม่แน่นอนหลังลบ/ตรวจไม่ผ่าน: ห้ามสั่งการอื่น (ยังไม่มีขั้นกู้คืนอัตโนมัติ) ดูไฟล์หรือเชื่อมต่อเพื่อตรวจได้เท่านั้น";
+    case Mode::Ota:
+      return "กำลังอัปเดตเฟิร์มแวร์ รอให้จบ";
+    case Mode::Idle:
+      if (c == Cmd::Abort) return "ไม่มีงานให้ยกเลิก";
+      if (c == Cmd::FlashResume) return "ไม่มีการเขียนที่ล้มกลางทางให้ทำต่อ";
+      return "คำสั่งนี้ไม่อนุญาตในสถานะปัจจุบัน";
+  }
+  return "คำสั่งนี้ไม่อนุญาตในสถานะปัจจุบัน";
+}
+
+}  // namespace box
 ''',
     'ESP8266_Firmware/include/checksum.h': r'''// Flash image size detection + checksum verification / repair
 //
@@ -3105,6 +3273,11 @@ class FlashJob {
   explicit FlashJob(KLine& k) : k_(k) {}
 
   bool busy() const { return state == JobState::Running; }
+  // Box-mode inputs (see include/box_mode.h and docs/BOX_MODES.md).
+  // readingPhase: only reads the ECU (dump, or flash Info/Backup). The ECU is not in flash mode yet.
+  bool readingPhase() const { return busy() && (kind == JobKind::Dump || phase == Phase::Info || phase == Phase::Backup); }
+  // erased: the ECU flash was (or may have been) erased in this write attempt. Set just before the erase request.
+  bool erased() const { return erased_; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
   // Refused (returns false) once the ECU may be in flash mode; the guard lives here, not only in the HTTP handler.
   bool abort() { if (!busy() || criticalPhase()) return false; abortReq_ = true; return true; }
@@ -3189,6 +3362,7 @@ class FlashJob {
     total = sz;
     done = at;
     resuming_ = true;
+    erased_ = true;  // the earlier attempt already erased the flash
     setStage("enter");
     setMsg("ทำต่อจากจุดที่ล้ม: เข้าโหมดแฟลชใหม่");
     phase = Phase::Enter;
@@ -3209,12 +3383,13 @@ class FlashJob {
 
   bool startFlash(bool recovery, String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
-    resumable_ = false;
     const char* path = recovery ? cfg::F_BACKUP : cfg::F_UPLOAD;
     ck::Report r;
     if (!ck::analyze(path, r) || !r.exists) { err = recovery ? "ไม่พบ /backup_orig.bin" : "ยังไม่ได้เลือกไฟล์"; return false; }
     if (!r.sizeOk) { err = "ขนาดไฟล์ไม่รองรับ (32–384KB)"; return false; }
     if (!r.valid) { err = "Checksum ไม่ผ่าน กรุณาตรวจเช็ก/ซ่อมก่อน"; return false; }
+    // Only a start that passed every check may drop the resume state (a refused start must not lose it).
+    resumable_ = false;
     reset(recovery ? JobKind::Recovery : JobKind::Flash, recovery);
     imgPath_ = path;
     imgSize_ = r.size;
@@ -3256,6 +3431,7 @@ class FlashJob {
   bool recovery_ = false;
   bool resumable_ = false;  // last flash write failed after the erase; can continue from resumeAt_
   bool resuming_ = false;   // this attempt continues an earlier write (no erase)
+  bool erased_ = false;     // the ECU flash was erased in this write attempt
   uint32_t resumeAt_ = 0;
   uint32_t resumeSize_ = 0;
   uint32_t resumeCrc_ = 0;  // CRC32 of the image that failed; resume must continue that exact image
@@ -3273,6 +3449,7 @@ class FlashJob {
     recovery_ = rec;
     abortReq_ = false;
     resuming_ = false;
+    erased_ = false;
     total = done = 0;
     flashSize_ = imgSize_ = 0;
     blk_ = rec ? cfg::SAFE_BLOCK : cfg::NORMAL_BLOCK;
@@ -3424,6 +3601,7 @@ class FlashJob {
     uint8_t out[16];
     size_t n = 0;
     const uint8_t d[1] = {cfg::SUB_ERASE};
+    erased_ = true;  // from here on the ECU may be blank, even if the request fails
     if (!k_.request(cfg::CMD_FLASH_SESSION, d, 1, out, n, cfg::ERASE_TIMEOUT_MS) || n < 2 || out[1] != cfg::SUB_ERASE)
       return fail("ลบแฟลชล้มเหลว! ใช้ Recovery ทันที");
     imgFile();
@@ -3983,6 +4161,7 @@ inline bool codeMatches(const String& entered) {
 #include "checksum.h"
 #include "livemap.h"
 #include "ecu_flash.h"
+#include "box_mode.h"
 #include "provision.h"
 
 extern "C" uint32_t _FS_start;
@@ -4020,6 +4199,7 @@ static File uploadFile;
 static bool uploadOk = false;
 static String uploadErr;
 static bool otaOk = false;
+static bool otaActive = false;  // between the start and the end of a /update upload (box mode Ota)
 static String otaErr;
 static bool otaFs = false;
 
@@ -4050,6 +4230,17 @@ static void sendJson(JsonDocument& doc, int code = 200) {
   serializeJson(doc, out);
   server.sendHeader("Cache-Control", "no-store");
   server.send(code, "application/json; charset=utf-8", out);
+}
+
+static void sendErr(int code, const String& msg);
+
+// Every command handler asks the box mode table first (include/box_mode.h, docs/BOX_MODES.md).
+static box::Mode boxMode() { return box::modeOf(job, otaActive); }
+static bool gate(box::Cmd c) {
+  box::Mode m = boxMode();
+  if (box::allowed(m, c)) return true;
+  sendErr(409, box::reason(m, c));
+  return false;
 }
 
 static void sendErr(int code, const String& msg) {
@@ -4134,7 +4325,7 @@ static void handleStatic() {
 
 // ------------------------------------------------------------------ API
 static void apiStatus() {
-  DynamicJsonDocument d(1024);
+  DynamicJsonDocument d(1536);
   d["ver"] = MOTORBOY_VERSION;
   d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
@@ -4150,6 +4341,11 @@ static void apiStatus() {
   char idHex[40] = "";
   for (size_t i = 0; i < ecuIdLen; i++) sprintf(idHex + i * 2, "%02X", ecuId[i]);
   l["id"] = idHex;
+  box::Mode bm = boxMode();
+  d["mode"] = box::modeName(bm);
+  JsonArray al = d.createNestedArray("allowed");
+  for (uint8_t c = 0; c < box::CMD_COUNT; c++)
+    if (box::allowed(bm, (box::Cmd)c)) al.add(box::cmdName((box::Cmd)c));
   JsonObject j = d.createNestedObject("job");
   j["kind"] = job.kindName();
   j["state"] = job.stateName();
@@ -4193,7 +4389,7 @@ static void apiLive() {
 }
 
 static void apiConnect() {
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::Connect)) return;
   liveOn = false;
 #ifdef MB_DEMO
   ecuConnected = true;
@@ -4207,7 +4403,9 @@ static void apiConnect() {
 }
 
 static void apiLiveMode() {
-  liveOn = server.arg("on") == "1" && ecuConnected;
+  if (server.arg("on") != "1") { liveOn = false; return sendOk(); }  // turning live off is always safe
+  if (!gate(box::Cmd::Live)) return;
+  liveOn = ecuConnected;
   sendOk();
 }
 
@@ -4215,7 +4413,7 @@ static void apiDtc() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::DtcRead)) return;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[64];
   size_t n = 0;
@@ -4241,7 +4439,7 @@ static void apiDtcClear() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
+  if (!gate(box::Cmd::DtcClear)) return;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[16];
   size_t n = 0;
@@ -4255,8 +4453,8 @@ static void apiDtcClear() {
 }
 
 static void apiChecksum() {
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   String mode = server.arg("mode");
+  if (!gate(mode == "fix" ? box::Cmd::ChecksumFix : box::Cmd::Checksum)) return;
   String a = server.arg("algo");
   ck::Algo algo = a == "16" ? ck::SUM16 : (a == "32" ? ck::SUM32 : ck::AUTO);
   ck::Report r;
@@ -4280,6 +4478,7 @@ static void apiDumpStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::DumpStart)) return;
   String err;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   liveOn = false;
@@ -4291,6 +4490,7 @@ static void apiFlashStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::FlashStart)) return;
   if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   bool rec = server.arg("recovery") == "1";
@@ -4305,6 +4505,7 @@ static void apiFlashResume() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!gate(box::Cmd::FlashResume)) return;
   if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -4315,18 +4516,21 @@ static void apiFlashResume() {
 
 // Clears a finished job from the status. Does not touch the ECU; a resumable write stays resumable.
 static void apiJobDismiss() {
+  if (!gate(box::Cmd::Dismiss)) return;
   String err;
   if (!job.dismiss(err)) return sendErr(409, err);
   sendOk();
 }
 
 static void apiAbort() {
+  if (!gate(box::Cmd::Abort)) return;
   if (!job.abort())
     return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
   sendOk();
 }
 
 static void apiDownload() {
+  if (!gate(box::Cmd::Download)) return;
   String w = server.arg("f");
   const char* p = w == "dump" ? cfg::F_DUMP : (w == "backup" ? cfg::F_BACKUP : (w == "upload" ? cfg::F_UPLOAD : nullptr));
   if (!p) return sendErr(400, "ไม่รู้จักไฟล์");
@@ -4346,6 +4550,7 @@ static void apiMapGet() {
 }
 
 static void apiMapSet() {
+  if (!gate(box::Cmd::MapSet)) return;
   DynamicJsonDocument d(1536);
   if (deserializeJson(d, server.arg("plain")) != DeserializationError::Ok) return sendErr(400, "JSON ไม่ถูกต้อง");
   liveData.apply(d.as<JsonObjectConst>());
@@ -4370,7 +4575,7 @@ static void uploadData() {
     uploadOk = false;
     uploadErr = "";
     if (!authorized()) { uploadErr = "forbidden"; return; }
-    if (job.busy()) { uploadErr = "กำลังทำงานแฟลชอยู่"; return; }
+    if (!box::allowed(boxMode(), box::Cmd::Upload)) { uploadErr = box::reason(boxMode(), box::Cmd::Upload); return; }
     uploadFile = LittleFS.open(cfg::F_UPLOAD, "w");
     if (!uploadFile) uploadErr = "เปิดไฟล์ไม่ได้";
     else uploadOk = true;
@@ -4398,6 +4603,7 @@ static void uploadData() {
 // ------------------------------------------------------------------ OTA (/update)
 // multipart field name "firmware" -> sketch, "filesystem" -> LittleFS image
 static void otaDone() {
+  otaActive = false;
   if (!authorized()) return deny();
   bool ok = otaOk && !Update.hasError();
   if (ok) {
@@ -4419,7 +4625,8 @@ static void otaData() {
     otaOk = false;
     otaErr = "";
     if (!authorized()) { otaErr = "forbidden"; return; }
-    if (job.busy()) { otaErr = "กำลังทำงานแฟลชอยู่"; return; }
+    if (!box::allowed(boxMode(), box::Cmd::Ota)) { otaErr = box::reason(boxMode(), box::Cmd::Ota); return; }
+    otaActive = true;  // cleared in otaDone (also after an aborted upload)
     otaFs = (up.name == "filesystem");
     Update.runAsync(true);
     bool begun;
@@ -4445,6 +4652,7 @@ static void otaData() {
     }
     if (!otaOk && otaFs) rebootAt = millis() + 900;  // FS was unmounted: restart to recover
   } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaActive = false;
     Update.end();
     otaOk = false;
     otaErr = "aborted";
@@ -4904,6 +5112,7 @@ button{font:inherit;color:inherit}
       <div class="row"><div class="lbl">PROGRESS</div><div class="mono" id="pct">0%</div></div>
       <div class="stripe"><i id="pbar"></i></div>
       <div class="desc" id="stage">พร้อม</div>
+      <div class="desc mono" id="mode-txt" style="font-size:.72rem">โหมดกล่อง: —</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
@@ -5032,10 +5241,14 @@ const DEMO = (() => {
     name: 'demo',
     init: () => '',
     hasToken: () => true,
-    status: () => wait(80, {
-      link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
-      job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
-    }),
+    status: () => wait(80, (() => {
+      const mode = (job.state === 'running') ? ((job.kind === 'dump' || job.stage === 'info' || job.stage === 'backup') ? 'reading' : 'flash_session') : 'idle';
+      return {
+        link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
+        job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
+        mode, allowed: boxAllowedList(mode),
+      };
+    })()),
     live: () => wait(40, (() => {
       const t = (Date.now() - t0) / 1000;
       const rpm = 1100 + 5200 * (0.5 + 0.5 * Math.sin(t / 2.4)) + 140 * Math.sin(t * 7);
@@ -5089,6 +5302,29 @@ const S = {
   fileName: '', fileSize: 0, fileLoaded: false,
 };
 const LOCK_V = 12.2;
+
+// Box mode table. C++ copy: include/box_mode.h (authoritative). In live mode the UI uses the list the firmware
+// sends in /api/status.allowed. This JS copy is used only by the demo simulator. Keep rows and columns in sync.
+// Columns: idle, reading, flash_session, write_failed, stuck, ota.
+const BOX_MODES = ['idle', 'reading', 'flash_session', 'write_failed', 'stuck', 'ota'];
+const BOX_TABLE = {
+  status: [1, 1, 1, 1, 1, 1], map_get: [1, 1, 1, 1, 1, 1],
+  connect: [1, 0, 0, 0, 1, 0], live: [1, 0, 0, 0, 0, 0],
+  dtc_read: [1, 0, 0, 0, 0, 0], dtc_clear: [1, 0, 0, 0, 0, 0],
+  checksum: [1, 1, 0, 1, 1, 0], checksum_fix: [1, 0, 0, 0, 0, 0],
+  upload: [1, 0, 0, 0, 0, 0], map_set: [1, 0, 0, 0, 0, 0],
+  dump_start: [1, 0, 0, 0, 0, 0], flash_start: [1, 0, 0, 0, 0, 0],
+  flash_resume: [0, 0, 0, 1, 0, 0], abort: [0, 1, 0, 0, 0, 0],
+  dismiss: [1, 0, 0, 0, 0, 0], download: [1, 0, 0, 1, 1, 0], ota: [1, 0, 0, 0, 0, 0],
+};
+function boxAllowedList(mode) {
+  const col = BOX_MODES.indexOf(mode);
+  return Object.keys(BOX_TABLE).filter(c => BOX_TABLE[c][col] === 1);
+}
+const BOX_MODE_TXT = {
+  idle: 'พร้อม', reading: 'กำลังอ่าน ECU (ยกเลิกได้)', flash_session: 'กำลังแฟลช ECU (ห้ามสั่งอื่น)',
+  write_failed: 'เขียนล้มกลางทาง (ทำต่อได้)', stuck: 'ECU อาจค้าง (ห้ามสั่งอื่น)', ota: 'กำลังอัปเดตเฟิร์มแวร์',
+};
 const GAUGE_LEN = 408.4;
 const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
 
@@ -5178,6 +5414,10 @@ function batterySafe() { const v = batteryV(); return v != null && v >= LOCK_V; 
 function jobRunning() { return S.status && S.status.job && S.status.job.state === 'running'; }
 
 function updateSafety() {
+  // The box decides which commands are allowed now (status.allowed). No status yet = nothing is allowed.
+  const can = (c) => !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes(c));
+  const mt = S.status && S.status.mode;
+  $('mode-txt').textContent = 'โหมดกล่อง: ' + (mt ? (BOX_MODE_TXT[mt] || mt) : 'ยังไม่ทราบ (ไม่มีสถานะจากกล่อง)');
   const v = batteryV();
   const safe = batterySafe();
   $('safe-card').classList.toggle('lock', !safe);
@@ -5187,28 +5427,29 @@ function updateSafety() {
   const fi = S.fileInfo;
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
-  $('btn-write').disabled = !ready || WRITE_LOCKED;
+  $('btn-write').disabled = !ready || WRITE_LOCKED || !can('flash_start');
   // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
   const jb = (S.status && S.status.job) || {};
   const canResume = !!jb.resumable && jb.state !== 'running';
   $('btn-resume').classList.toggle('hide', !canResume);
-  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe || !can('flash_resume');
   const finished = ['done', 'failed', 'aborted'].includes(jb.state);
   $('btn-dismiss').classList.toggle('hide', !finished || canResume);
-  $('btn-dismiss').disabled = busy;
-  $('btn-read-ecu').disabled = !(S.connected && !busy);
-  $('btn-read').disabled = !S.connected || busy;
-  $('file').disabled = busy;
+  $('btn-dismiss').disabled = busy || !can('dismiss');
+  $('btn-read-ecu').disabled = !(S.connected && !busy && can('dump_start'));
+  $('btn-read').disabled = !(S.connected && !busy && can('dtc_read'));
+  $('file').disabled = busy || !can('upload');
   // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
   const files = (S.status && S.status.files) || {};
-  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0);
-  $('btn-save-dump').disabled = !(files.dump > 0 && !busy);
-  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy);
-  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy);
+  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0 && can('flash_start'));
+  $('btn-save-dump').disabled = !(files.dump > 0 && !busy && can('download'));
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy && can('download'));
+  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy && can('dtc_clear'));
+  $('btn-scan').disabled = busy || !!scanTimer || !can('live');
   const fi2 = S.fileInfo;
-  $('btn-ck').disabled = !S.fileLoaded || busy;
+  $('btn-ck').disabled = !S.fileLoaded || busy || !can('checksum');
   $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
-  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy;
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy || !can('checksum_fix');
 }
 
 function renderFile(name, size, info) {
@@ -5233,7 +5474,7 @@ function renderJob(job) {
     ['enter', 'erase', 'write', 'verify', 'finish'].includes(job.stage);
   const abortBtn = $('btn-abort');
   abortBtn.classList.toggle('hide', job.state !== 'running');
-  abortBtn.disabled = critical;
+  abortBtn.disabled = critical || !(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('abort'));
   abortBtn.textContent = critical ? 'ยกเลิกไม่ได้ (กำลังเขียน ECU)' : 'ABORT';
   const key = job.kind + ':' + job.state + ':' + job.msg;
   if (key !== S.lastJob && job.state !== 'idle') {
@@ -5595,7 +5836,10 @@ function init() {
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
-  $('pill').addEventListener('click', () => { if (!S.connected && !jobRunning() && !(S.cmdBusy > 0)) connectEcu(); });
+  $('pill').addEventListener('click', () => {
+    const canConnect = !!(S.status && Array.isArray(S.status.allowed) && S.status.allowed.includes('connect'));
+    if (!S.connected && canConnect && !jobRunning() && !(S.cmdBusy > 0)) connectEcu();
+  });
 
   $('btn-read').addEventListener('click', async () => {
     try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}

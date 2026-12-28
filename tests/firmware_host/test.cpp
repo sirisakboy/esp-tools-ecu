@@ -8,6 +8,9 @@
 #include "kline.h"
 #include "checksum.h"
 #include "ecu_flash.h"
+#ifdef HAS_RESUME
+#include "box_mode.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 
@@ -253,6 +256,91 @@ int main(int argc, char** argv) {
     CHECK(!job.abort(), "abort refused in critical phase");
     runJob(job);
     CHECK(job.state == JobState::Done, "job not cut short by a refused abort");
+    } else if (!strcmp(sc, "J")) {
+    // Box mode table: the mode follows the real job state, and each row of the table is checked.
+    printf("J: box modes and the command table (include/box_mode.h)\n");
+    namespace B = box;
+    auto setup = [&]() {
+      reset(SZ);
+      LittleFS.files[cfg::F_UPLOAD] = std::make_shared<Blob>(); LittleFS.files[cfg::F_UPLOAD]->d = img;
+      LittleFS.files[cfg::F_BACKUP] = std::make_shared<Blob>(); LittleFS.files[cfg::F_BACKUP]->d.assign(SZ, 0x11);
+    };
+    auto toCritical = [&]() { int g = 0; while (!job.criticalPhase() && g++ < 100000) job.step(); };
+    // Idle
+    setup();
+    CHECK(B::modeOf(job, false) == B::Mode::Idle, "no job -> Idle");
+    CHECK(B::allowed(B::Mode::Idle, B::Cmd::FlashStart), "Idle: flash start allowed (handler gates still apply)");
+    CHECK(!B::allowed(B::Mode::Idle, B::Cmd::Abort), "Idle: abort refused (no job)");
+    CHECK(!B::allowed(B::Mode::Idle, B::Cmd::FlashResume), "Idle: resume refused (no failed write)");
+    // Reading: a dump only reads the ECU
+    CHECK(job.startDump(err), "dump accepted");
+    CHECK(B::modeOf(job, false) == B::Mode::Reading, "dump running -> Reading");
+    CHECK(B::allowed(B::Mode::Reading, B::Cmd::Abort), "Reading: abort allowed (dump can stop safely)");
+    CHECK(!B::allowed(B::Mode::Reading, B::Cmd::FlashStart), "Reading: flash start refused");
+    CHECK(!B::allowed(B::Mode::Reading, B::Cmd::Download), "Reading: download refused (file still growing)");
+    CHECK(!B::allowed(B::Mode::Reading, B::Cmd::Live), "Reading: live on refused");
+    runJob(job);
+    CHECK(B::modeOf(job, false) == B::Mode::Idle, "dump finished -> Idle");
+    // FlashSession: the ECU is in flash mode
+    setup();
+    CHECK(job.startFlash(false, err), "flash accepted");
+    toCritical();
+    CHECK(B::modeOf(job, false) == B::Mode::FlashSession, "Enter..Finish -> FlashSession");
+    CHECK(!B::allowed(B::Mode::FlashSession, B::Cmd::Abort), "FlashSession: abort refused");
+    CHECK(!B::allowed(B::Mode::FlashSession, B::Cmd::Dismiss), "FlashSession: dismiss refused");
+    CHECK(!B::allowed(B::Mode::FlashSession, B::Cmd::Upload), "FlashSession: upload refused");
+    CHECK(!B::allowed(B::Mode::FlashSession, B::Cmd::Connect), "FlashSession: connect refused");
+    CHECK(B::allowed(B::Mode::FlashSession, B::Cmd::Status), "FlashSession: status allowed");
+    runJob(job);
+    // WriteFailed: failed after erase at a known block
+    setup();
+    failWriteAt = 0x4000;
+    CHECK(job.startFlash(false, err), "flash accepted (write fault)");
+    runJob(job);
+    CHECK(B::modeOf(job, false) == B::Mode::WriteFailed, "write failed mid-way -> WriteFailed");
+    CHECK(B::allowed(B::Mode::WriteFailed, B::Cmd::FlashResume), "WriteFailed: resume allowed");
+    CHECK(!B::allowed(B::Mode::WriteFailed, B::Cmd::FlashStart), "WriteFailed: start over (erase again) refused");
+    CHECK(!B::allowed(B::Mode::WriteFailed, B::Cmd::Dismiss), "WriteFailed: dismiss refused (would drop the resume)");
+    CHECK(!B::allowed(B::Mode::WriteFailed, B::Cmd::Upload), "WriteFailed: replacing the image refused");
+    CHECK(!B::allowed(B::Mode::WriteFailed, B::Cmd::Ota), "WriteFailed: OTA reboot refused");
+    CHECK(!B::allowed(B::Mode::WriteFailed, B::Cmd::DtcClear), "WriteFailed: DTC clear refused");
+    CHECK(B::allowed(B::Mode::WriteFailed, B::Cmd::Download), "WriteFailed: download allowed");
+    failWriteAt = -1;
+    // Stuck: failed after erase, not resumable (verify mismatch)
+    setup();
+    corruptAt = 0x1234;
+    CHECK(job.startFlash(false, err), "flash accepted (verify fault)");
+    runJob(job);
+    CHECK(B::modeOf(job, false) == B::Mode::Stuck, "verify failed after erase -> Stuck");
+    CHECK(!B::allowed(B::Mode::Stuck, B::Cmd::FlashStart), "Stuck: flash start refused");
+    CHECK(!B::allowed(B::Mode::Stuck, B::Cmd::FlashResume), "Stuck: resume refused (not resumable)");
+    CHECK(!B::allowed(B::Mode::Stuck, B::Cmd::Dismiss), "Stuck: dismiss refused (would hide the danger)");
+    CHECK(B::allowed(B::Mode::Stuck, B::Cmd::Connect), "Stuck: connect (probe) allowed");
+    CHECK(B::allowed(B::Mode::Stuck, B::Cmd::Download), "Stuck: download allowed");
+    corruptAt = -1;
+    // Failed before erase: the ECU was not changed, so the box is Idle again.
+    // (Test setup only: clear the finished Stuck job at engine level. The table is not bypassed.)
+    CHECK(job.dismiss(err), "test setup: clear the finished job");
+    setup();
+    dropBatAfterWrites = -1;
+    LittleFS.files[cfg::F_UPLOAD]->d.clear();  // no image -> refused before any ECU access
+    CHECK(!job.startFlash(false, err), "flash refused without an image");
+    CHECK(B::modeOf(job, false) == B::Mode::Idle, "refused before start -> Idle");
+    // Ota: the box is busy with a firmware upload
+    CHECK(B::modeOf(job, true) == B::Mode::Ota, "OTA upload -> Ota");
+    CHECK(!B::allowed(B::Mode::Ota, B::Cmd::Upload), "Ota: upload refused");
+    CHECK(!B::allowed(B::Mode::Ota, B::Cmd::FlashStart), "Ota: flash start refused");
+    // Every mode: status is always allowed; only Reading may abort; only WriteFailed may resume
+    bool statusAll = true, abortOnlyReading = true, resumeOnlyFailed = true;
+    for (int m = 0; m <= (int)B::Mode::Ota; m++) {
+      statusAll = statusAll && B::allowed((B::Mode)m, B::Cmd::Status);
+      abortOnlyReading = abortOnlyReading && (B::allowed((B::Mode)m, B::Cmd::Abort) == ((B::Mode)m == B::Mode::Reading));
+      resumeOnlyFailed = resumeOnlyFailed && (B::allowed((B::Mode)m, B::Cmd::FlashResume) == ((B::Mode)m == B::Mode::WriteFailed));
+    }
+    CHECK(statusAll, "status is allowed in every mode");
+    CHECK(abortOnlyReading, "abort is allowed only while reading");
+    CHECK(resumeOnlyFailed, "resume is allowed only after a failed write");
+    CHECK(!B::allowed(B::Mode::FlashSession, B::Cmd::Download), "FlashSession: download refused");
 #endif
   } else if (!strcmp(sc, "F")) {
     printf("F (H4): ECU answers with a 200-byte frame to a 1-byte request\n");

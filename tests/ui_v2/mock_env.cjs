@@ -45,6 +45,9 @@ http.createServer((req, res) => {
   if (u.pathname === '/api/status') return send(res, 200, {
     link: { ecu: connected, rtt: 40, age: 100, ok: okCount, err: errCount, live: liveOn, id: connected ? '8E1A002C' : '' },
     job: { kind: 'none', state: 'idle', stage: '', pct: 0, done: 0, total: 0, msg: '' },
+    // Box mode as the firmware reports it when idle (see include/box_mode.h). Without this list the UI locks every command.
+    mode: 'idle',
+    allowed: ['status','map_get','connect','live','dtc_read','dtc_clear','checksum','checksum_fix','upload','map_set','dump_start','flash_start','dismiss','download','ota'],
     files: { upload: 0, dump: 0, backup: 0, free: 1000000 },
   });
   if (u.pathname === '/api/live') {

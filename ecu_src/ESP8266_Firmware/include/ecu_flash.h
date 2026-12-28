@@ -24,6 +24,11 @@ class FlashJob {
   explicit FlashJob(KLine& k) : k_(k) {}
 
   bool busy() const { return state == JobState::Running; }
+  // Box-mode inputs (see include/box_mode.h and docs/BOX_MODES.md).
+  // readingPhase: only reads the ECU (dump, or flash Info/Backup). The ECU is not in flash mode yet.
+  bool readingPhase() const { return busy() && (kind == JobKind::Dump || phase == Phase::Info || phase == Phase::Backup); }
+  // erased: the ECU flash was (or may have been) erased in this write attempt. Set just before the erase request.
+  bool erased() const { return erased_; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
   // Refused (returns false) once the ECU may be in flash mode; the guard lives here, not only in the HTTP handler.
   bool abort() { if (!busy() || criticalPhase()) return false; abortReq_ = true; return true; }
@@ -108,6 +113,7 @@ class FlashJob {
     total = sz;
     done = at;
     resuming_ = true;
+    erased_ = true;  // the earlier attempt already erased the flash
     setStage("enter");
     setMsg("ทำต่อจากจุดที่ล้ม: เข้าโหมดแฟลชใหม่");
     phase = Phase::Enter;
@@ -128,12 +134,13 @@ class FlashJob {
 
   bool startFlash(bool recovery, String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
-    resumable_ = false;
     const char* path = recovery ? cfg::F_BACKUP : cfg::F_UPLOAD;
     ck::Report r;
     if (!ck::analyze(path, r) || !r.exists) { err = recovery ? "ไม่พบ /backup_orig.bin" : "ยังไม่ได้เลือกไฟล์"; return false; }
     if (!r.sizeOk) { err = "ขนาดไฟล์ไม่รองรับ (32–384KB)"; return false; }
     if (!r.valid) { err = "Checksum ไม่ผ่าน กรุณาตรวจเช็ก/ซ่อมก่อน"; return false; }
+    // Only a start that passed every check may drop the resume state (a refused start must not lose it).
+    resumable_ = false;
     reset(recovery ? JobKind::Recovery : JobKind::Flash, recovery);
     imgPath_ = path;
     imgSize_ = r.size;
@@ -175,6 +182,7 @@ class FlashJob {
   bool recovery_ = false;
   bool resumable_ = false;  // last flash write failed after the erase; can continue from resumeAt_
   bool resuming_ = false;   // this attempt continues an earlier write (no erase)
+  bool erased_ = false;     // the ECU flash was erased in this write attempt
   uint32_t resumeAt_ = 0;
   uint32_t resumeSize_ = 0;
   uint32_t resumeCrc_ = 0;  // CRC32 of the image that failed; resume must continue that exact image
@@ -192,6 +200,7 @@ class FlashJob {
     recovery_ = rec;
     abortReq_ = false;
     resuming_ = false;
+    erased_ = false;
     total = done = 0;
     flashSize_ = imgSize_ = 0;
     blk_ = rec ? cfg::SAFE_BLOCK : cfg::NORMAL_BLOCK;
@@ -343,6 +352,7 @@ class FlashJob {
     uint8_t out[16];
     size_t n = 0;
     const uint8_t d[1] = {cfg::SUB_ERASE};
+    erased_ = true;  // from here on the ECU may be blank, even if the request fails
     if (!k_.request(cfg::CMD_FLASH_SESSION, d, 1, out, n, cfg::ERASE_TIMEOUT_MS) || n < 2 || out[1] != cfg::SUB_ERASE)
       return fail("ลบแฟลชล้มเหลว! ใช้ Recovery ทันที");
     imgFile();
