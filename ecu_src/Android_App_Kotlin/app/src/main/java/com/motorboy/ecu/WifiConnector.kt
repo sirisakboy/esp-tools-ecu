@@ -46,6 +46,7 @@ class WifiConnector(
     private var receiver: BroadcastReceiver? = null
     private var timeout: Runnable? = null
     private var listener: Listener? = null
+    private var binding = false
 
     fun connect(l: Listener) {
         disconnect()
@@ -57,6 +58,7 @@ class WifiConnector(
     fun disconnect() {
         timeout?.let { main.removeCallbacks(it) }
         timeout = null
+        binding = false
         specCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         specCallback = null
         receiver?.let { runCatching { ctx.unregisterReceiver(it) } }
@@ -79,6 +81,7 @@ class WifiConnector(
     }
 
     private fun bound(n: Network) {
+        if (Ecu.network == n) return  // already bound: avoid a second CONNECTED (second setup request)
         timeout?.let { main.removeCallbacks(it) }
         cm.bindProcessToNetwork(n)
         Ecu.network = n
@@ -133,9 +136,9 @@ class WifiConnector(
             override fun onReceive(c: Context, intent: Intent) {
                 val info = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
                 if (info == null) return
-                if (info.isConnected) {
-                    if (wifi.connectionInfo?.ssid == quoted) tryBind(0)
-                } else if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
+                // Android 8.x returns "<unknown ssid>" when location is off, so do not match on the SSID here.
+                if (info.isConnected) tryBind(0)
+                else if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
                     Ecu.network = null
                     post(State.LOST, ssid)
                 }
@@ -168,19 +171,37 @@ class WifiConnector(
         wifi.disconnect()
         wifi.enableNetwork(id, true)
         wifi.reconnect()
-        // Already attached? (receiver only fires on changes)
-        if (wifi.connectionInfo?.ssid == quoted) tryBind(0)
+        // Already attached? (the receiver only fires on changes)
+        tryBind(0)
     }
 
-    @Suppress("DEPRECATION")
+    /**
+     * Legacy (Android 8.x): bind to the Wi-Fi network that actually carries the ECU subnet
+     * (192.168.4.0/24). Matching on the SSID or taking "any Wi-Fi" can pick the phone's home
+     * network instead, and the SSID is unreadable without location. Polls for up to 20 s.
+     */
     private fun tryBind(attempt: Int) {
-        val n = cm.allNetworks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (attempt == 0) {
+            if (binding) return
+            binding = true
         }
+        val n = findEcuNetwork()
         if (n != null) {
+            binding = false
             bound(n)
-        } else if (attempt < 8) {
-            main.postDelayed({ tryBind(attempt + 1) }, 400)
+        } else if (attempt < 40) {
+            main.postDelayed({ tryBind(attempt + 1) }, 500)
+        } else {
+            binding = false
+            post(State.FAILED, "ไม่พบเครือข่ายกล่อง 192.168.4.x")
         }
+    }
+
+    private fun findEcuNetwork(): Network? = cm.allNetworks.firstOrNull { n ->
+        cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+            cm.getLinkProperties(n)?.linkAddresses?.any { la ->
+                val a = la.address
+                a is java.net.Inet4Address && a.hostAddress?.startsWith("192.168.4.") == true
+            } == true
     }
 }

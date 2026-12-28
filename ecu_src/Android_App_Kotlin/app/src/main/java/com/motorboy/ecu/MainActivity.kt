@@ -227,7 +227,7 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.GONE
         setupPanel.visibility = View.VISIBLE
         setupBtn.isEnabled = true
-        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)"
+        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)\n\nถ้าเชื่อมไม่ได้อัตโนมัติ: เปิด Wi-Fi ของมือถือ เลือก MB-SETUP แล้วกลับมากดตั้งค่า"
     }
 
     private fun setupFailed(msg: String) {
