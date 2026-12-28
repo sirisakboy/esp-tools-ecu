@@ -186,6 +186,8 @@ static void apiStatus() {
   j["kind"] = job.kindName();
   j["state"] = job.stateName();
   j["stage"] = job.stage;
+  j["resumable"] = job.resumable();
+  j["resumeAt"] = job.resumeAt();
   j["pct"] = job.pct();
   j["done"] = job.done;
   j["total"] = job.total;
@@ -330,10 +332,29 @@ static void apiFlashStart() {
   sendOk();
 }
 
+// Continue a write that failed mid-way (same gates as WRITE: demo off, write gate open, battery OK).
+static void apiFlashResume() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
+  if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
+  String err;
+  if (!batteryAllowsFlash(err)) return sendErr(412, err);
+  liveOn = false;
+  if (!job.startResume(err)) return sendErr(409, err);
+  sendOk();
+}
+
+// Clears a finished job from the status. Does not touch the ECU; a resumable write stays resumable.
+static void apiJobDismiss() {
+  String err;
+  if (!job.dismiss(err)) return sendErr(409, err);
+  sendOk();
+}
+
 static void apiAbort() {
-  if (job.busy() && job.criticalPhase())
+  if (!job.abort())
     return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
-  job.abort();
   sendOk();
 }
 
@@ -627,6 +648,8 @@ void setup() {
   route("/api/dump/start", HTTP_POST, apiDumpStart);
   route("/api/flash/start", HTTP_POST, apiFlashStart);
   route("/api/abort", HTTP_POST, apiAbort);
+  route("/api/flash/resume", HTTP_POST, apiFlashResume);
+  route("/api/job/dismiss", HTTP_POST, apiJobDismiss);
   route("/api/download", HTTP_GET, apiDownload);
   route("/api/map", HTTP_GET, apiMapGet);
   route("/api/map", HTTP_POST, apiMapSet);

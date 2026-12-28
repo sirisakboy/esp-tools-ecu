@@ -268,6 +268,8 @@ button{font:inherit;color:inherit}
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
+      <button class="btn btn-cy hide" id="btn-resume" type="button" disabled title="ทำต่อจากจุดที่เขียนล้ม (ไม่ลบ ECU ใหม่) ล็อกเหมือน WRITE จนกว่าจะทดสอบบนโต๊ะ">ทำต่อจากจุดที่ล้ม (LOCKED)</button>
+      <button class="btn btn-out hide" id="btn-dismiss" type="button">ปิดรายการงาน</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
     </div>
 
@@ -347,6 +349,9 @@ const ECU_ADAPTER = (() => {
     startFlash: (recovery) => req('POST', '/api/flash/start' + (recovery ? '?recovery=1' : '')),
     startDump: () => req('POST', '/api/dump/start'),
     abort: () => req('POST', '/api/abort'),
+    // POST /api/flash/resume: continue a write that failed mid-way (no second erase). POST /api/job/dismiss: clear a finished job.
+    resume: () => req('POST', '/api/flash/resume'),
+    dismiss: () => req('POST', '/api/job/dismiss'),
     downloadPath: (which) => '/api/download?f=' + which,
     // firmware key -> UI key. Edit if livemap.json renames channels.
     keyMap: { rpm: 'rpm', tps: 'tps', bat: 'bat', ect: 'ect', o2: 'o2', ign: 'ign', inj: 'inj' },
@@ -425,6 +430,8 @@ const DEMO = (() => {
     startFlash: () => wait(120, (runJob('flash', 'SIMULATION: จำลองการเขียน'), { ok: true })),
     startDump: () => wait(120, (runJob('dump', 'SIMULATION: จำลองการดูด'), { ok: true })),
     abort: () => wait(50, (clearInterval(timer), job.state = 'aborted', job.msg = 'ยกเลิกแล้ว', { ok: true })),
+    resume: () => wait(120, (runJob('flash', 'SIMULATION: ทำต่อจากจุดที่ล้ม'), { ok: true })),
+    dismiss: () => wait(20, (job.state = 'idle', job.msg = '', { ok: true })),
     downloadPath: (which) => '/api/download?f=' + which,
     keyMap: ECU_ADAPTER.keyMap,
   };
@@ -540,6 +547,14 @@ function updateSafety() {
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
   $('btn-write').disabled = !ready || WRITE_LOCKED;
+  // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
+  const jb = (S.status && S.status.job) || {};
+  const canResume = !!jb.resumable && jb.state !== 'running';
+  $('btn-resume').classList.toggle('hide', !canResume);
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  const finished = ['done', 'failed', 'aborted'].includes(jb.state);
+  $('btn-dismiss').classList.toggle('hide', !finished || canResume);
+  $('btn-dismiss').disabled = busy;
   $('btn-read-ecu').disabled = !(S.connected && !busy);
   $('btn-read').disabled = !S.connected || busy;
   $('file').disabled = busy;
@@ -1015,6 +1030,18 @@ function init() {
       log('เริ่มกู้ชีพกล่อง (Safe-Speed)', 'w');
       pollStatus();
     } catch (e) {}
+  });
+  $('btn-resume').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('การทำต่อถูกล็อก (การเขียน ECU ยังไม่ได้ทดสอบบนโต๊ะ)', 'w'); return; }
+    if (!confirm('ทำต่อจากจุดที่เขียนล้ม? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน (ไม่ลบ ECU ใหม่)')) return;
+    try {
+      await act('RESUME', () => S.backend.resume());
+      log('ทำต่อจากจุดที่เขียนล้ม (ห้ามปิดสวิตช์กุญแจ)', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-dismiss').addEventListener('click', async () => {
+    try { await act('DISMISS', () => S.backend.dismiss()); pollStatus(); } catch (e) {}
   });
   $('btn-scan').addEventListener('click', startHealthScan);
   $('btn-abort').addEventListener('click', async () => {

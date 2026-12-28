@@ -25,7 +25,8 @@ class FlashJob {
 
   bool busy() const { return state == JobState::Running; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
-  void abort() { if (busy()) abortReq_ = true; }
+  // Refused (returns false) once the ECU may be in flash mode; the guard lives here, not only in the HTTP handler.
+  bool abort() { if (!busy() || criticalPhase()) return false; abortReq_ = true; return true; }
   // From entering the flash session to the end of verify, an abort would leave the ECU in flash mode
   // or with a half-written image. The request is refused in these phases (the job runs to its end or fails).
   bool criticalPhase() const {
@@ -53,6 +54,7 @@ class FlashJob {
 
   bool startDump(String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    resumable_ = false;
     reset(JobKind::Dump, false);
     outPath_ = cfg::F_DUMP;
     setStage("info");
@@ -62,8 +64,71 @@ class FlashJob {
     return true;
   }
 
+  // A write that failed mid-way (after the erase) can continue from the failed block.
+  bool resumable() const { return resumable_; }
+  uint32_t resumeAt() const { return resumeAt_; }
+
+  // CRC32 + size of a LittleFS file (used to tie a resume to the exact image that failed).
+  static bool fileCrc(const char* path, uint32_t& crcOut, uint32_t& sizeOut) {
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    uint32_t c = 0xFFFFFFFFUL, n = 0;
+    uint8_t buf[128];
+    while (f.available()) {
+      size_t k = f.read(buf, sizeof(buf));
+      for (size_t i = 0; i < k; i++) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320UL & (0UL - (c & 1UL)));
+      }
+      n += k;
+      yield();
+    }
+    f.close();
+    crcOut = ~c;
+    sizeOut = n;
+    return true;
+  }
+
+  // Continue the failed write: re-enter the flash session, skip the erase, write from resumeAt_,
+  // then the normal full read-back verify. Verify is what proves the ECU image is correct.
+  bool startResume(String& err) {
+    if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    if (!resumable_) { err = "ไม่มีงานเขียนที่ล้มกลางทางให้ทำต่อ"; return false; }
+    ck::Report r;
+    uint32_t crc = 0, sz0 = 0;
+    if (!fileCrc(cfg::F_UPLOAD, crc, sz0) || sz0 != resumeSize_ || crc != resumeCrc_) {
+      err = "ไฟล์ภาพไม่ใช่ไฟล์เดิมของงานที่ล้ม ใช้ WRITE ใหม่";
+      return false;
+    }
+    if (!ck::analyze(cfg::F_UPLOAD, r) || !r.exists || !r.sizeOk || !r.valid) { err = "Checksum ไม่ผ่าน ทำต่อไม่ได้"; return false; }
+    uint32_t sz = resumeSize_, at = resumeAt_;
+    reset(JobKind::Flash, false);
+    imgPath_ = cfg::F_UPLOAD;
+    imgSize_ = sz;
+    total = sz;
+    done = at;
+    resuming_ = true;
+    setStage("enter");
+    setMsg("ทำต่อจากจุดที่ล้ม: เข้าโหมดแฟลชใหม่");
+    phase = Phase::Enter;
+    state = JobState::Running;
+    return true;
+  }
+
+  // Clears a finished job from the status (Done/Failed/Aborted -> Idle). Never touches the ECU.
+  bool dismiss(String& err) {
+    if (busy()) { err = "งานกำลังทำงาน"; return false; }
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Aborted) {
+      state = JobState::Idle;
+      setMsg("");
+      setStage("");
+    }
+    return true;
+  }
+
   bool startFlash(bool recovery, String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    resumable_ = false;
     const char* path = recovery ? cfg::F_BACKUP : cfg::F_UPLOAD;
     ck::Report r;
     if (!ck::analyze(path, r) || !r.exists) { err = recovery ? "ไม่พบ /backup_orig.bin" : "ยังไม่ได้เลือกไฟล์"; return false; }
@@ -108,6 +173,11 @@ class FlashJob {
   KLine& k_;
   bool abortReq_ = false;
   bool recovery_ = false;
+  bool resumable_ = false;  // last flash write failed after the erase; can continue from resumeAt_
+  bool resuming_ = false;   // this attempt continues an earlier write (no erase)
+  uint32_t resumeAt_ = 0;
+  uint32_t resumeSize_ = 0;
+  uint32_t resumeCrc_ = 0;  // CRC32 of the image that failed; resume must continue that exact image
   const char* outPath_ = cfg::F_DUMP;
   const char* imgPath_ = cfg::F_UPLOAD;
   uint32_t imgSize_ = 0;
@@ -121,6 +191,7 @@ class FlashJob {
     kind = k;
     recovery_ = rec;
     abortReq_ = false;
+    resuming_ = false;
     total = done = 0;
     flashSize_ = imgSize_ = 0;
     blk_ = rec ? cfg::SAFE_BLOCK : cfg::NORMAL_BLOCK;
@@ -131,6 +202,12 @@ class FlashJob {
   void setStage(const char* s) { strlcpy(stage, s, sizeof(stage)); }
   void fail(const char* m) {
     if (file_) file_.close();
+    if (phase == Phase::Write && kind == JobKind::Flash && !recovery_) {
+      resumeAt_ = done;  // done only moves after an acknowledged block, so this is the first unwritten block
+      resumeSize_ = imgSize_;
+      uint32_t sz = 0;
+      resumable_ = fileCrc(imgPath_, resumeCrc_, sz) && sz == imgSize_;
+    }
     setMsg(m);
     state = JobState::Failed;
     phase = Phase::End;
@@ -242,7 +319,19 @@ class FlashJob {
     uint8_t out[16];
     size_t n = 0;
     const uint8_t d[1] = {cfg::SUB_ENTER};
-    if (!tx(cfg::CMD_FLASH_SESSION, d, 1, out, n) || n < 2 || out[1] != cfg::SUB_ENTER) return fail("ECU ไม่ยอมเข้าโหมดแฟลช");
+    if (!tx(cfg::CMD_FLASH_SESSION, d, 1, out, n) || n < 2 || out[1] != cfg::SUB_ENTER)
+      return fail(resuming_ ? "ทำต่อไม่ได้: ECU ไม่ยอมเข้าโหมดแฟลช (ปิด-เปิดกุญแจ แล้วลองใหม่)" : "ECU ไม่ยอมเข้าโหมดแฟลช");
+    if (resuming_) {
+      // Erase from the first attempt still holds (flash is non-volatile). Write on from the failed block.
+      if (batteryHook && !batteryHook()) return fail("แบตเตอรี่ต่ำ ยังไม่ได้ทำต่อ (ยังไม่ได้เขียนเพิ่ม)");
+      imgFile();
+      if (!file_) return fail("เปิดไฟล์ภาพแฟลชไม่ได้");
+      done = resumeAt_;
+      setStage("write");
+      setMsg("ทำต่อจากจุดที่ล้ม");
+      phase = Phase::Write;
+      return;
+    }
     setStage("erase");
     setMsg("กำลังลบแฟลช (รอสักครู่ ห้ามถอดไฟ)");
     phase = Phase::Erase;
@@ -331,6 +420,7 @@ class FlashJob {
     const uint8_t d[1] = {cfg::SUB_FINISH};
     k_.request(cfg::CMD_FLASH_SESSION, d, 1, out, n, 1500);  // ECU may reset without answering
     done = total;
+    resumable_ = false;
     // Only reached after Verify passed. A silent FINISH only means the ECU reset itself.
     setMsg(recovery_ ? "กู้ชีพกล่องสำเร็จ (ตรวจสอบแล้ว)" : "แฟลชสำเร็จ (ตรวจสอบแล้ว)");
     state = JobState::Done;

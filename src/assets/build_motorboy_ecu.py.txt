@@ -1811,7 +1811,7 @@ board = nodemcuv2
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.3\"
+    -D MOTORBOY_VERSION=\"demo-0.1.4\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -2092,6 +2092,8 @@ button{font:inherit;color:inherit}
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
+      <button class="btn btn-cy hide" id="btn-resume" type="button" disabled title="ทำต่อจากจุดที่เขียนล้ม (ไม่ลบ ECU ใหม่) ล็อกเหมือน WRITE จนกว่าจะทดสอบบนโต๊ะ">ทำต่อจากจุดที่ล้ม (LOCKED)</button>
+      <button class="btn btn-out hide" id="btn-dismiss" type="button">ปิดรายการงาน</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
     </div>
 
@@ -2171,6 +2173,9 @@ const ECU_ADAPTER = (() => {
     startFlash: (recovery) => req('POST', '/api/flash/start' + (recovery ? '?recovery=1' : '')),
     startDump: () => req('POST', '/api/dump/start'),
     abort: () => req('POST', '/api/abort'),
+    // POST /api/flash/resume: continue a write that failed mid-way (no second erase). POST /api/job/dismiss: clear a finished job.
+    resume: () => req('POST', '/api/flash/resume'),
+    dismiss: () => req('POST', '/api/job/dismiss'),
     downloadPath: (which) => '/api/download?f=' + which,
     // firmware key -> UI key. Edit if livemap.json renames channels.
     keyMap: { rpm: 'rpm', tps: 'tps', bat: 'bat', ect: 'ect', o2: 'o2', ign: 'ign', inj: 'inj' },
@@ -2249,6 +2254,8 @@ const DEMO = (() => {
     startFlash: () => wait(120, (runJob('flash', 'SIMULATION: จำลองการเขียน'), { ok: true })),
     startDump: () => wait(120, (runJob('dump', 'SIMULATION: จำลองการดูด'), { ok: true })),
     abort: () => wait(50, (clearInterval(timer), job.state = 'aborted', job.msg = 'ยกเลิกแล้ว', { ok: true })),
+    resume: () => wait(120, (runJob('flash', 'SIMULATION: ทำต่อจากจุดที่ล้ม'), { ok: true })),
+    dismiss: () => wait(20, (job.state = 'idle', job.msg = '', { ok: true })),
     downloadPath: (which) => '/api/download?f=' + which,
     keyMap: ECU_ADAPTER.keyMap,
   };
@@ -2364,6 +2371,14 @@ function updateSafety() {
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
   $('btn-write').disabled = !ready || WRITE_LOCKED;
+  // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
+  const jb = (S.status && S.status.job) || {};
+  const canResume = !!jb.resumable && jb.state !== 'running';
+  $('btn-resume').classList.toggle('hide', !canResume);
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  const finished = ['done', 'failed', 'aborted'].includes(jb.state);
+  $('btn-dismiss').classList.toggle('hide', !finished || canResume);
+  $('btn-dismiss').disabled = busy;
   $('btn-read-ecu').disabled = !(S.connected && !busy);
   $('btn-read').disabled = !S.connected || busy;
   $('file').disabled = busy;
@@ -2840,6 +2855,18 @@ function init() {
       pollStatus();
     } catch (e) {}
   });
+  $('btn-resume').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('การทำต่อถูกล็อก (การเขียน ECU ยังไม่ได้ทดสอบบนโต๊ะ)', 'w'); return; }
+    if (!confirm('ทำต่อจากจุดที่เขียนล้ม? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน (ไม่ลบ ECU ใหม่)')) return;
+    try {
+      await act('RESUME', () => S.backend.resume());
+      log('ทำต่อจากจุดที่เขียนล้ม (ห้ามปิดสวิตช์กุญแจ)', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-dismiss').addEventListener('click', async () => {
+    try { await act('DISMISS', () => S.backend.dismiss()); pollStatus(); } catch (e) {}
+  });
   $('btn-scan').addEventListener('click', startHealthScan);
   $('btn-abort').addEventListener('click', async () => {
     if (!confirm('ยกเลิกงานที่กำลังทำอยู่? (ถ้า ECU อยู่ในโหมดแฟลชอาจต้องปิด-เปิดกุญแจใหม่)')) return;
@@ -3079,7 +3106,8 @@ class FlashJob {
 
   bool busy() const { return state == JobState::Running; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
-  void abort() { if (busy()) abortReq_ = true; }
+  // Refused (returns false) once the ECU may be in flash mode; the guard lives here, not only in the HTTP handler.
+  bool abort() { if (!busy() || criticalPhase()) return false; abortReq_ = true; return true; }
   // From entering the flash session to the end of verify, an abort would leave the ECU in flash mode
   // or with a half-written image. The request is refused in these phases (the job runs to its end or fails).
   bool criticalPhase() const {
@@ -3107,6 +3135,7 @@ class FlashJob {
 
   bool startDump(String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    resumable_ = false;
     reset(JobKind::Dump, false);
     outPath_ = cfg::F_DUMP;
     setStage("info");
@@ -3116,8 +3145,71 @@ class FlashJob {
     return true;
   }
 
+  // A write that failed mid-way (after the erase) can continue from the failed block.
+  bool resumable() const { return resumable_; }
+  uint32_t resumeAt() const { return resumeAt_; }
+
+  // CRC32 + size of a LittleFS file (used to tie a resume to the exact image that failed).
+  static bool fileCrc(const char* path, uint32_t& crcOut, uint32_t& sizeOut) {
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    uint32_t c = 0xFFFFFFFFUL, n = 0;
+    uint8_t buf[128];
+    while (f.available()) {
+      size_t k = f.read(buf, sizeof(buf));
+      for (size_t i = 0; i < k; i++) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320UL & (0UL - (c & 1UL)));
+      }
+      n += k;
+      yield();
+    }
+    f.close();
+    crcOut = ~c;
+    sizeOut = n;
+    return true;
+  }
+
+  // Continue the failed write: re-enter the flash session, skip the erase, write from resumeAt_,
+  // then the normal full read-back verify. Verify is what proves the ECU image is correct.
+  bool startResume(String& err) {
+    if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    if (!resumable_) { err = "ไม่มีงานเขียนที่ล้มกลางทางให้ทำต่อ"; return false; }
+    ck::Report r;
+    uint32_t crc = 0, sz0 = 0;
+    if (!fileCrc(cfg::F_UPLOAD, crc, sz0) || sz0 != resumeSize_ || crc != resumeCrc_) {
+      err = "ไฟล์ภาพไม่ใช่ไฟล์เดิมของงานที่ล้ม ใช้ WRITE ใหม่";
+      return false;
+    }
+    if (!ck::analyze(cfg::F_UPLOAD, r) || !r.exists || !r.sizeOk || !r.valid) { err = "Checksum ไม่ผ่าน ทำต่อไม่ได้"; return false; }
+    uint32_t sz = resumeSize_, at = resumeAt_;
+    reset(JobKind::Flash, false);
+    imgPath_ = cfg::F_UPLOAD;
+    imgSize_ = sz;
+    total = sz;
+    done = at;
+    resuming_ = true;
+    setStage("enter");
+    setMsg("ทำต่อจากจุดที่ล้ม: เข้าโหมดแฟลชใหม่");
+    phase = Phase::Enter;
+    state = JobState::Running;
+    return true;
+  }
+
+  // Clears a finished job from the status (Done/Failed/Aborted -> Idle). Never touches the ECU.
+  bool dismiss(String& err) {
+    if (busy()) { err = "งานกำลังทำงาน"; return false; }
+    if (state == JobState::Done || state == JobState::Failed || state == JobState::Aborted) {
+      state = JobState::Idle;
+      setMsg("");
+      setStage("");
+    }
+    return true;
+  }
+
   bool startFlash(bool recovery, String& err) {
     if (busy()) { err = "งานอื่นกำลังทำงาน"; return false; }
+    resumable_ = false;
     const char* path = recovery ? cfg::F_BACKUP : cfg::F_UPLOAD;
     ck::Report r;
     if (!ck::analyze(path, r) || !r.exists) { err = recovery ? "ไม่พบ /backup_orig.bin" : "ยังไม่ได้เลือกไฟล์"; return false; }
@@ -3162,6 +3254,11 @@ class FlashJob {
   KLine& k_;
   bool abortReq_ = false;
   bool recovery_ = false;
+  bool resumable_ = false;  // last flash write failed after the erase; can continue from resumeAt_
+  bool resuming_ = false;   // this attempt continues an earlier write (no erase)
+  uint32_t resumeAt_ = 0;
+  uint32_t resumeSize_ = 0;
+  uint32_t resumeCrc_ = 0;  // CRC32 of the image that failed; resume must continue that exact image
   const char* outPath_ = cfg::F_DUMP;
   const char* imgPath_ = cfg::F_UPLOAD;
   uint32_t imgSize_ = 0;
@@ -3175,6 +3272,7 @@ class FlashJob {
     kind = k;
     recovery_ = rec;
     abortReq_ = false;
+    resuming_ = false;
     total = done = 0;
     flashSize_ = imgSize_ = 0;
     blk_ = rec ? cfg::SAFE_BLOCK : cfg::NORMAL_BLOCK;
@@ -3185,6 +3283,12 @@ class FlashJob {
   void setStage(const char* s) { strlcpy(stage, s, sizeof(stage)); }
   void fail(const char* m) {
     if (file_) file_.close();
+    if (phase == Phase::Write && kind == JobKind::Flash && !recovery_) {
+      resumeAt_ = done;  // done only moves after an acknowledged block, so this is the first unwritten block
+      resumeSize_ = imgSize_;
+      uint32_t sz = 0;
+      resumable_ = fileCrc(imgPath_, resumeCrc_, sz) && sz == imgSize_;
+    }
     setMsg(m);
     state = JobState::Failed;
     phase = Phase::End;
@@ -3296,7 +3400,19 @@ class FlashJob {
     uint8_t out[16];
     size_t n = 0;
     const uint8_t d[1] = {cfg::SUB_ENTER};
-    if (!tx(cfg::CMD_FLASH_SESSION, d, 1, out, n) || n < 2 || out[1] != cfg::SUB_ENTER) return fail("ECU ไม่ยอมเข้าโหมดแฟลช");
+    if (!tx(cfg::CMD_FLASH_SESSION, d, 1, out, n) || n < 2 || out[1] != cfg::SUB_ENTER)
+      return fail(resuming_ ? "ทำต่อไม่ได้: ECU ไม่ยอมเข้าโหมดแฟลช (ปิด-เปิดกุญแจ แล้วลองใหม่)" : "ECU ไม่ยอมเข้าโหมดแฟลช");
+    if (resuming_) {
+      // Erase from the first attempt still holds (flash is non-volatile). Write on from the failed block.
+      if (batteryHook && !batteryHook()) return fail("แบตเตอรี่ต่ำ ยังไม่ได้ทำต่อ (ยังไม่ได้เขียนเพิ่ม)");
+      imgFile();
+      if (!file_) return fail("เปิดไฟล์ภาพแฟลชไม่ได้");
+      done = resumeAt_;
+      setStage("write");
+      setMsg("ทำต่อจากจุดที่ล้ม");
+      phase = Phase::Write;
+      return;
+    }
     setStage("erase");
     setMsg("กำลังลบแฟลช (รอสักครู่ ห้ามถอดไฟ)");
     phase = Phase::Erase;
@@ -3385,6 +3501,7 @@ class FlashJob {
     const uint8_t d[1] = {cfg::SUB_FINISH};
     k_.request(cfg::CMD_FLASH_SESSION, d, 1, out, n, 1500);  // ECU may reset without answering
     done = total;
+    resumable_ = false;
     // Only reached after Verify passed. A silent FINISH only means the ECU reset itself.
     setMsg(recovery_ ? "กู้ชีพกล่องสำเร็จ (ตรวจสอบแล้ว)" : "แฟลชสำเร็จ (ตรวจสอบแล้ว)");
     state = JobState::Done;
@@ -4037,6 +4154,8 @@ static void apiStatus() {
   j["kind"] = job.kindName();
   j["state"] = job.stateName();
   j["stage"] = job.stage;
+  j["resumable"] = job.resumable();
+  j["resumeAt"] = job.resumeAt();
   j["pct"] = job.pct();
   j["done"] = job.done;
   j["total"] = job.total;
@@ -4181,10 +4300,29 @@ static void apiFlashStart() {
   sendOk();
 }
 
+// Continue a write that failed mid-way (same gates as WRITE: demo off, write gate open, battery OK).
+static void apiFlashResume() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
+  if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
+  String err;
+  if (!batteryAllowsFlash(err)) return sendErr(412, err);
+  liveOn = false;
+  if (!job.startResume(err)) return sendErr(409, err);
+  sendOk();
+}
+
+// Clears a finished job from the status. Does not touch the ECU; a resumable write stays resumable.
+static void apiJobDismiss() {
+  String err;
+  if (!job.dismiss(err)) return sendErr(409, err);
+  sendOk();
+}
+
 static void apiAbort() {
-  if (job.busy() && job.criticalPhase())
+  if (!job.abort())
     return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
-  job.abort();
   sendOk();
 }
 
@@ -4478,6 +4616,8 @@ void setup() {
   route("/api/dump/start", HTTP_POST, apiDumpStart);
   route("/api/flash/start", HTTP_POST, apiFlashStart);
   route("/api/abort", HTTP_POST, apiAbort);
+  route("/api/flash/resume", HTTP_POST, apiFlashResume);
+  route("/api/job/dismiss", HTTP_POST, apiJobDismiss);
   route("/api/download", HTTP_GET, apiDownload);
   route("/api/map", HTTP_GET, apiMapGet);
   route("/api/map", HTTP_POST, apiMapSet);
@@ -4769,6 +4909,8 @@ button{font:inherit;color:inherit}
       <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
+      <button class="btn btn-cy hide" id="btn-resume" type="button" disabled title="ทำต่อจากจุดที่เขียนล้ม (ไม่ลบ ECU ใหม่) ล็อกเหมือน WRITE จนกว่าจะทดสอบบนโต๊ะ">ทำต่อจากจุดที่ล้ม (LOCKED)</button>
+      <button class="btn btn-out hide" id="btn-dismiss" type="button">ปิดรายการงาน</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
     </div>
 
@@ -4848,6 +4990,9 @@ const ECU_ADAPTER = (() => {
     startFlash: (recovery) => req('POST', '/api/flash/start' + (recovery ? '?recovery=1' : '')),
     startDump: () => req('POST', '/api/dump/start'),
     abort: () => req('POST', '/api/abort'),
+    // POST /api/flash/resume: continue a write that failed mid-way (no second erase). POST /api/job/dismiss: clear a finished job.
+    resume: () => req('POST', '/api/flash/resume'),
+    dismiss: () => req('POST', '/api/job/dismiss'),
     downloadPath: (which) => '/api/download?f=' + which,
     // firmware key -> UI key. Edit if livemap.json renames channels.
     keyMap: { rpm: 'rpm', tps: 'tps', bat: 'bat', ect: 'ect', o2: 'o2', ign: 'ign', inj: 'inj' },
@@ -4926,6 +5071,8 @@ const DEMO = (() => {
     startFlash: () => wait(120, (runJob('flash', 'SIMULATION: จำลองการเขียน'), { ok: true })),
     startDump: () => wait(120, (runJob('dump', 'SIMULATION: จำลองการดูด'), { ok: true })),
     abort: () => wait(50, (clearInterval(timer), job.state = 'aborted', job.msg = 'ยกเลิกแล้ว', { ok: true })),
+    resume: () => wait(120, (runJob('flash', 'SIMULATION: ทำต่อจากจุดที่ล้ม'), { ok: true })),
+    dismiss: () => wait(20, (job.state = 'idle', job.msg = '', { ok: true })),
     downloadPath: (which) => '/api/download?f=' + which,
     keyMap: ECU_ADAPTER.keyMap,
   };
@@ -5041,6 +5188,14 @@ function updateSafety() {
   const busy = jobRunning() || (S.cmdBusy || 0) > 0;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
   $('btn-write').disabled = !ready || WRITE_LOCKED;
+  // Resume writes the ECU too: same lock as WRITE. Shown only when the firmware reports a failed write that can continue.
+  const jb = (S.status && S.status.job) || {};
+  const canResume = !!jb.resumable && jb.state !== 'running';
+  $('btn-resume').classList.toggle('hide', !canResume);
+  $('btn-resume').disabled = !canResume || !S.connected || busy || WRITE_LOCKED || !safe;
+  const finished = ['done', 'failed', 'aborted'].includes(jb.state);
+  $('btn-dismiss').classList.toggle('hide', !finished || canResume);
+  $('btn-dismiss').disabled = busy;
   $('btn-read-ecu').disabled = !(S.connected && !busy);
   $('btn-read').disabled = !S.connected || busy;
   $('file').disabled = busy;
@@ -5516,6 +5671,18 @@ function init() {
       log('เริ่มกู้ชีพกล่อง (Safe-Speed)', 'w');
       pollStatus();
     } catch (e) {}
+  });
+  $('btn-resume').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('การทำต่อถูกล็อก (การเขียน ECU ยังไม่ได้ทดสอบบนโต๊ะ)', 'w'); return; }
+    if (!confirm('ทำต่อจากจุดที่เขียนล้ม? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน (ไม่ลบ ECU ใหม่)')) return;
+    try {
+      await act('RESUME', () => S.backend.resume());
+      log('ทำต่อจากจุดที่เขียนล้ม (ห้ามปิดสวิตช์กุญแจ)', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-dismiss').addEventListener('click', async () => {
+    try { await act('DISMISS', () => S.backend.dismiss()); pollStatus(); } catch (e) {}
   });
   $('btn-scan').addEventListener('click', startHealthScan);
   $('btn-abort').addEventListener('click', async () => {

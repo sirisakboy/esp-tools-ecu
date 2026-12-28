@@ -28,6 +28,7 @@ static int eraseCount = 0;
 static int corruptAt = -1;
 static int writeBlocks = 0;
 static int dropBatAfterWrites = -1;
+static int failWriteAt = -1;  // write block at this address is refused (NAK) while set
 static float batV = 13.8f;
 static std::vector<uint8_t> cur;
 
@@ -71,6 +72,7 @@ static void handleFrame() {
   } else if (cmd == 0x7D) {
     uint32_t addr = ((uint32_t)d[0] << 16) | (d[1] << 8) | d[2];
     uint8_t len = d[3];
+    if (failWriteAt >= 0 && (int)addr == failWriteAt) { reply({0x7D, 0x7F}); return; }  // NAK
     for (uint8_t i = 0; i < len; i++) {
       uint32_t at = addr + i;
       mem[at] = d[4 + i];
@@ -125,7 +127,7 @@ static std::vector<uint8_t> makeImage(size_t size, uint32_t seed) {
 
 static void reset(size_t size) {
   mem.assign(size, 0x5A);
-  eraseCount = 0; corruptAt = -1; writeBlocks = 0; dropBatAfterWrites = -1;
+  eraseCount = 0; corruptAt = -1; writeBlocks = 0; dropBatAfterWrites = -1; failWriteAt = -1;
   silentInfo = false; oversizeReply = false; batV = 13.8f;
   cur.clear(); Serial.rx.clear();
   LittleFS.files.clear();
@@ -205,6 +207,51 @@ int main(int argc, char** argv) {
     runJob(job);
     CHECK(job.state == JobState::Failed, "job must STOP when battery drops mid-write");
     printf("  msg: %s\n", job.msg);
+  } else if (!strcmp(sc, "G")) {
+    printf("G: write refused mid-way, then continue from the failed block\n");
+    reset(SZ);
+    LittleFS.files[cfg::F_UPLOAD] = std::make_shared<Blob>(); LittleFS.files[cfg::F_UPLOAD]->d = img;
+    LittleFS.files[cfg::F_BACKUP] = std::make_shared<Blob>(); LittleFS.files[cfg::F_BACKUP]->d.assign(SZ, 0x11);
+    failWriteAt = 0x4000;
+    CHECK(job.startFlash(false, err), "startFlash accepted");
+    runJob(job);
+    CHECK(job.state == JobState::Failed, "write fails at 0x4000");
+    CHECK(job.resumable(), "failed write is resumable");
+    CHECK(job.resumeAt() == 0x4000, "resume point = first unwritten block");
+    CHECK(eraseCount == 1, "erase happened once before the failure");
+    failWriteAt = -1;  // the fault clears (e.g. reconnect)
+    CHECK(job.startResume(err), "resume accepted");
+    runJob(job);
+    CHECK(job.state == JobState::Done, "resume completes and passes verify");
+    CHECK(eraseCount == 1, "resume does NOT erase again");
+    CHECK(mem == img, "ECU memory equals image after resume");
+    CHECK(!job.resumable(), "resume state cleared after success");
+    printf("  msg: %s\n", job.msg);
+  } else if (!strcmp(sc, "H")) {
+    printf("H: nothing to resume, and an image that changed is refused\n");
+    reset(SZ);
+    LittleFS.files[cfg::F_UPLOAD] = std::make_shared<Blob>(); LittleFS.files[cfg::F_UPLOAD]->d = img;
+    LittleFS.files[cfg::F_BACKUP] = std::make_shared<Blob>(); LittleFS.files[cfg::F_BACKUP]->d.assign(SZ, 0x11);
+    CHECK(!job.startResume(err), "no resume without a failed write");
+    failWriteAt = 0x4000;
+    CHECK(job.startFlash(false, err), "startFlash accepted");
+    runJob(job);
+    CHECK(job.resumable(), "failed write is resumable");
+    LittleFS.files[cfg::F_UPLOAD]->d = makeImage(SZ, 99);  // a different image is uploaded
+    failWriteAt = -1;
+    CHECK(!job.startResume(err), "resume refused when the image changed");
+  } else if (!strcmp(sc, "I")) {
+    printf("I: abort refused while the ECU may be in flash mode\n");
+    reset(SZ);
+    LittleFS.files[cfg::F_UPLOAD] = std::make_shared<Blob>(); LittleFS.files[cfg::F_UPLOAD]->d = img;
+    LittleFS.files[cfg::F_BACKUP] = std::make_shared<Blob>(); LittleFS.files[cfg::F_BACKUP]->d.assign(SZ, 0x11);
+    CHECK(job.startFlash(false, err), "startFlash accepted");
+    int guard = 0;
+    while (!job.criticalPhase() && guard++ < 100000) job.step();
+    CHECK(job.criticalPhase(), "reached a critical phase");
+    CHECK(!job.abort(), "abort refused in critical phase");
+    runJob(job);
+    CHECK(job.state == JobState::Done, "job not cut short by a refused abort");
   } else if (!strcmp(sc, "F")) {
     printf("F (H4): ECU answers with a 200-byte frame to a 1-byte request\n");
     reset(SZ);
