@@ -71,34 +71,39 @@ object EcuProfiles {
         val root = readLearned(ctx)
         val arr = root.optJSONArray("profiles") ?: JSONArray()
         val now = System.currentTimeMillis()
-        var row: JSONObject? = null
+        // Find the existing row (same ECM ID and size) or create one. Non-null from here on.
+        var found: JSONObject? = null
         for (i in 0 until arr.length()) {
             val r = arr.optJSONObject(i) ?: continue
-            if (norm(r.optString("ecmId")) == id && r.optLong("sizeBytes", 0) == sizeBytes) { row = r; break }
+            if (norm(r.optString("ecmId")) == id && r.optLong("sizeBytes", 0L) == sizeBytes) {
+                found = r
+                break
+            }
         }
-        if (row == null) {
-            row = JSONObject()
-                .put("ecmId", id)
-                .put("sizeBytes", sizeBytes)
-                .put("sizeKB", sizeBytes / 1024)
-                .put("model", "")
-                .put("year", "")
-                .put("ecuCode", "")
-                .put("checksumOffset", JSONObject.NULL)
-                .put("checksumAlgo", JSONObject.NULL)
-                .put("source", "learned")
-                .put("seen", 0)
-                .put("firstSeen", now)
-            arr.put(row)
-        }
+        val row: JSONObject = found ?: newRow(id, sizeBytes, now).also { arr.put(it) }
         if (model.isNotBlank()) row.put("model", model.trim())
         if (year.isNotBlank()) row.put("year", year.trim())
         if (ecuCode.isNotBlank()) row.put("ecuCode", ecuCode.trim().uppercase())
-        row.put("seen", row.optInt("seen", 0) + 1).put("lastSeen", now)
+        row.put("seen", row.optInt("seen", 0) + 1)
+        row.put("lastSeen", now)
         root.put("profiles", arr)
         learnedFile(ctx).writeText(root.toString(2))
         return row
     }
+
+    private fun newRow(id: String, sizeBytes: Long, now: Long): JSONObject =
+        JSONObject()
+            .put("ecmId", id)
+            .put("sizeBytes", sizeBytes)
+            .put("sizeKB", sizeBytes / 1024L)
+            .put("model", "")
+            .put("year", "")
+            .put("ecuCode", "")
+            .put("checksumOffset", JSONObject.NULL)
+            .put("checksumAlgo", JSONObject.NULL)
+            .put("source", "learned")
+            .put("seen", 0)
+            .put("firstSeen", now)
 
     /** Learned rows as text, for export to Downloads. */
     fun learnedText(ctx: Context): String = readLearned(ctx).toString(2)
