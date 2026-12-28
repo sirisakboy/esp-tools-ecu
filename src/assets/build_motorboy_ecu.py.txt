@@ -2361,20 +2361,22 @@ function updateSafety() {
   $('safe-txt').textContent = v == null ? 'NO LIVE DATA' : (safe ? 'SAFE' : 'LOW BATT LOCK');
   $('safe-v').innerHTML = (v == null ? '--' : v.toFixed(1)) + '<small>V</small>';
   const fi = S.fileInfo;
-  const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !jobRunning());
+  const busy = jobRunning() || (S.cmdBusy || 0) > 0;
+  const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
   $('btn-write').disabled = !ready || WRITE_LOCKED;
-  $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
-  $('btn-read').disabled = !S.connected;
+  $('btn-read-ecu').disabled = !(S.connected && !busy);
+  $('btn-read').disabled = !S.connected || busy;
+  $('file').disabled = busy;
   // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
   const files = (S.status && S.status.files) || {};
-  $('btn-recovery').disabled = !(S.connected && !jobRunning() && !WRITE_LOCKED && files.backup > 0);
-  $('btn-save-dump').disabled = !(files.dump > 0 && !jobRunning());
-  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
-  $('btn-clear').disabled = !(S.connected && S.dtcRead);
+  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0);
+  $('btn-save-dump').disabled = !(files.dump > 0 && !busy);
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy);
+  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy);
   const fi2 = S.fileInfo;
-  $('btn-ck').disabled = !S.fileLoaded || jobRunning();
+  $('btn-ck').disabled = !S.fileLoaded || busy;
   $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
-  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || jobRunning();
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy;
 }
 
 function renderFile(name, size, info) {
@@ -2395,7 +2397,12 @@ function renderJob(job) {
   $('pct').textContent = pct + '%';
   $('pbar').style.width = pct + '%';
   $('stage').textContent = job.msg || job.stage || (job.state === 'idle' ? 'พร้อม' : job.state);
-  $('btn-abort').classList.toggle('hide', job.state !== 'running');
+  const critical = (job.kind === 'flash' || job.kind === 'recovery') &&
+    ['enter', 'erase', 'write', 'verify', 'finish'].includes(job.stage);
+  const abortBtn = $('btn-abort');
+  abortBtn.classList.toggle('hide', job.state !== 'running');
+  abortBtn.disabled = critical;
+  abortBtn.textContent = critical ? 'ยกเลิกไม่ได้ (กำลังเขียน ECU)' : 'ABORT';
   const key = job.kind + ':' + job.state + ':' + job.msg;
   if (key !== S.lastJob && job.state !== 'idle') {
     S.lastJob = key;
@@ -2507,6 +2514,7 @@ function renderHealth(results) {
 
 function startHealthScan() {
   if (scanTimer) return;
+  if (jobRunning() || (S.cmdBusy || 0) > 0) { log('HEALTH: รองานปัจจุบันให้จบก่อน', 'w'); return; }
   if (!S.connected || !S.live) {
     $('scan-txt').textContent = 'ต้องเชื่อมต่อ ECU ก่อน (แตะสถานะด้านบน)';
     log('HEALTH: ยังไม่ได้เชื่อมต่อ ECU', 'w');
@@ -2640,7 +2648,10 @@ window.MOTORBOY.PROJECT.GARAGE.nativeEvent = function (type, payload) {
 };
 
 /* ---------- actions ---------- */
+// Every command goes through act(). The command buttons lock as soon as it is sent (cmdBusy),
+// not one second later when the status poll sees the job, so a double tap cannot send a second command.
 async function act(label, fn) {
+  S.cmdBusy = (S.cmdBusy || 0) + 1; updateSafety();
   try {
     const r = await fn();
     if (r && r.ok === false) throw new Error(r.error || 'failed');
@@ -2648,6 +2659,8 @@ async function act(label, fn) {
   } catch (e) {
     log(label + ' ล้มเหลว: ' + e.message, 'e');
     throw e;
+  } finally {
+    S.cmdBusy = Math.max(0, (S.cmdBusy || 1) - 1); updateSafety();
   }
 }
 
@@ -2750,7 +2763,7 @@ function init() {
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
-  $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });
+  $('pill').addEventListener('click', () => { if (!S.connected && !jobRunning() && !(S.cmdBusy > 0)) connectEcu(); });
 
   $('btn-read').addEventListener('click', async () => {
     try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}
@@ -2829,6 +2842,7 @@ function init() {
   });
   $('btn-scan').addEventListener('click', startHealthScan);
   $('btn-abort').addEventListener('click', async () => {
+    if (!confirm('ยกเลิกงานที่กำลังทำอยู่? (ถ้า ECU อยู่ในโหมดแฟลชอาจต้องปิด-เปิดกุญแจใหม่)')) return;
     try { await act('ABORT', () => S.backend.abort()); pollStatus(); } catch (e) {}
   });
 
@@ -3066,6 +3080,12 @@ class FlashJob {
   bool busy() const { return state == JobState::Running; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
   void abort() { if (busy()) abortReq_ = true; }
+  // From entering the flash session to the end of verify, an abort would leave the ECU in flash mode
+  // or with a half-written image. The request is refused in these phases (the job runs to its end or fails).
+  bool criticalPhase() const {
+    return phase == Phase::Enter || phase == Phase::Erase || phase == Phase::Write ||
+           phase == Phase::Verify || phase == Phase::Finish;
+  }
 
   const char* kindName() const {
     switch (kind) {
@@ -4162,6 +4182,8 @@ static void apiFlashStart() {
 }
 
 static void apiAbort() {
+  if (job.busy() && job.criticalPhase())
+    return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
   job.abort();
   sendOk();
 }
@@ -5016,20 +5038,22 @@ function updateSafety() {
   $('safe-txt').textContent = v == null ? 'NO LIVE DATA' : (safe ? 'SAFE' : 'LOW BATT LOCK');
   $('safe-v').innerHTML = (v == null ? '--' : v.toFixed(1)) + '<small>V</small>';
   const fi = S.fileInfo;
-  const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !jobRunning());
+  const busy = jobRunning() || (S.cmdBusy || 0) > 0;
+  const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !busy);
   $('btn-write').disabled = !ready || WRITE_LOCKED;
-  $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
-  $('btn-read').disabled = !S.connected;
+  $('btn-read-ecu').disabled = !(S.connected && !busy);
+  $('btn-read').disabled = !S.connected || busy;
+  $('file').disabled = busy;
   // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
   const files = (S.status && S.status.files) || {};
-  $('btn-recovery').disabled = !(S.connected && !jobRunning() && !WRITE_LOCKED && files.backup > 0);
-  $('btn-save-dump').disabled = !(files.dump > 0 && !jobRunning());
-  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
-  $('btn-clear').disabled = !(S.connected && S.dtcRead);
+  $('btn-recovery').disabled = !(S.connected && !busy && !WRITE_LOCKED && files.backup > 0);
+  $('btn-save-dump').disabled = !(files.dump > 0 && !busy);
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded && !busy);
+  $('btn-clear').disabled = !(S.connected && S.dtcRead && !busy);
   const fi2 = S.fileInfo;
-  $('btn-ck').disabled = !S.fileLoaded || jobRunning();
+  $('btn-ck').disabled = !S.fileLoaded || busy;
   $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
-  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || jobRunning();
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || busy;
 }
 
 function renderFile(name, size, info) {
@@ -5050,7 +5074,12 @@ function renderJob(job) {
   $('pct').textContent = pct + '%';
   $('pbar').style.width = pct + '%';
   $('stage').textContent = job.msg || job.stage || (job.state === 'idle' ? 'พร้อม' : job.state);
-  $('btn-abort').classList.toggle('hide', job.state !== 'running');
+  const critical = (job.kind === 'flash' || job.kind === 'recovery') &&
+    ['enter', 'erase', 'write', 'verify', 'finish'].includes(job.stage);
+  const abortBtn = $('btn-abort');
+  abortBtn.classList.toggle('hide', job.state !== 'running');
+  abortBtn.disabled = critical;
+  abortBtn.textContent = critical ? 'ยกเลิกไม่ได้ (กำลังเขียน ECU)' : 'ABORT';
   const key = job.kind + ':' + job.state + ':' + job.msg;
   if (key !== S.lastJob && job.state !== 'idle') {
     S.lastJob = key;
@@ -5162,6 +5191,7 @@ function renderHealth(results) {
 
 function startHealthScan() {
   if (scanTimer) return;
+  if (jobRunning() || (S.cmdBusy || 0) > 0) { log('HEALTH: รองานปัจจุบันให้จบก่อน', 'w'); return; }
   if (!S.connected || !S.live) {
     $('scan-txt').textContent = 'ต้องเชื่อมต่อ ECU ก่อน (แตะสถานะด้านบน)';
     log('HEALTH: ยังไม่ได้เชื่อมต่อ ECU', 'w');
@@ -5295,7 +5325,10 @@ window.MOTORBOY.PROJECT.GARAGE.nativeEvent = function (type, payload) {
 };
 
 /* ---------- actions ---------- */
+// Every command goes through act(). The command buttons lock as soon as it is sent (cmdBusy),
+// not one second later when the status poll sees the job, so a double tap cannot send a second command.
 async function act(label, fn) {
+  S.cmdBusy = (S.cmdBusy || 0) + 1; updateSafety();
   try {
     const r = await fn();
     if (r && r.ok === false) throw new Error(r.error || 'failed');
@@ -5303,6 +5336,8 @@ async function act(label, fn) {
   } catch (e) {
     log(label + ' ล้มเหลว: ' + e.message, 'e');
     throw e;
+  } finally {
+    S.cmdBusy = Math.max(0, (S.cmdBusy || 1) - 1); updateSafety();
   }
 }
 
@@ -5405,7 +5440,7 @@ function init() {
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
-  $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });
+  $('pill').addEventListener('click', () => { if (!S.connected && !jobRunning() && !(S.cmdBusy > 0)) connectEcu(); });
 
   $('btn-read').addEventListener('click', async () => {
     try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}
@@ -5484,6 +5519,7 @@ function init() {
   });
   $('btn-scan').addEventListener('click', startHealthScan);
   $('btn-abort').addEventListener('click', async () => {
+    if (!confirm('ยกเลิกงานที่กำลังทำอยู่? (ถ้า ECU อยู่ในโหมดแฟลชอาจต้องปิด-เปิดกุญแจใหม่)')) return;
     try { await act('ABORT', () => S.backend.abort()); pollStatus(); } catch (e) {}
   });
 

@@ -331,6 +331,8 @@ static void apiFlashStart() {
 }
 
 static void apiAbort() {
+  if (job.busy() && job.criticalPhase())
+    return sendErr(409, "กำลังเข้าโหมดแฟลช/ลบ/เขียน/ตรวจสอบ ห้ามยกเลิกกลางคัน (ECU อาจค้าง) รอให้จบงาน");
   job.abort();
   sendOk();
 }

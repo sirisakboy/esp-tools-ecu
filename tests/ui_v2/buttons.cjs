@@ -106,7 +106,9 @@ const check = (name, cond) => { if (!cond) fails++; console.log((cond ? 'PASS ' 
   check('locked WRITE/RECOVERY start no job', !term().includes('เริ่มเขียน ECU') && !term().includes('เริ่มกู้ชีพ'));
 
   // ---- read / backup (the job that drives progress and ABORT in demo)
-  q('btn-read-ecu').click(); await sleep(1100);
+  q('btn-read-ecu').click();
+  check('READ locks the moment it is sent (no double tap)', q('btn-read-ecu').disabled === true && q('btn-read').disabled === true);
+  await sleep(1100);
   check('READ/BACKUP starts a job', term().includes('เริ่มดูดไฟล์ ECU'));
   check('progress moves', await waitFor(() => Number(q('pct').textContent.replace('%', '')) > 0, 4000));
   check('ABORT visible while running', !q('btn-abort').classList.contains('hide'));

@@ -26,6 +26,12 @@ class FlashJob {
   bool busy() const { return state == JobState::Running; }
   uint8_t pct() const { return total ? (uint8_t)(((uint64_t)done * 100ULL) / total) : 0; }
   void abort() { if (busy()) abortReq_ = true; }
+  // From entering the flash session to the end of verify, an abort would leave the ECU in flash mode
+  // or with a half-written image. The request is refused in these phases (the job runs to its end or fails).
+  bool criticalPhase() const {
+    return phase == Phase::Enter || phase == Phase::Erase || phase == Phase::Write ||
+           phase == Phase::Verify || phase == Phase::Finish;
+  }
 
   const char* kindName() const {
     switch (kind) {
