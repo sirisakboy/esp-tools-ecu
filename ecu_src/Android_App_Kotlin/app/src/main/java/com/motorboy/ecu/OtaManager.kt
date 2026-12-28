@@ -21,8 +21,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Manifest JSON:
  * { "version": "4.1.1",
  *   "firmware":   { "url": "https://.../firmware.bin",   "sha256": "<hex>" },
- *   "filesystem": { "url": "https://.../littlefs.bin",   "sha256": "<hex>" } }
- * Either section may be omitted.
+ *   "filesystem": { "url": "https://.../littlefs.bin",   "sha256": "<hex>" },
+ *   "releases": [ { "version": "4.1.1", "firmware": {...}, "filesystem": {...} }, ... ] }
+ * Either section may be omitted. "releases" lists the newest few versions (the server keeps 5);
+ * the user can install any of them, including an older one (downgrade / rollback).
  */
 class OtaManager(
     private val ctx: Context,
@@ -37,12 +39,52 @@ class OtaManager(
     private val fwFile get() = File(dir, "firmware.bin")
     private val fsFile get() = File(dir, "filesystem.bin")
 
-    fun info(): JSONObject = JSONObject()
-        .put("enabled", BuildConfig.MB_OTA_URL.isNotBlank())
-        .put("version", prefs.getString("version", "") ?: "")
-        .put("fwReady", fwFile.exists())
-        .put("fsReady", fsFile.exists())
-        .put("busy", busy.get())
+    /** Versions listed by the last successful manifest check (cached, works offline). */
+    private fun cachedManifest(): JSONObject? =
+        prefs.getString("manifest", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    fun info(): JSONObject {
+        val installed = prefs.getString("version", "") ?: ""
+        val mf = cachedManifest()
+        val latest = mf?.optString("version", "") ?: ""
+        val versions = org.json.JSONArray()
+        mf?.optJSONArray("releases")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("version")?.let { versions.put(it) }
+        }
+        return JSONObject()
+            .put("enabled", BuildConfig.MB_OTA_URL.isNotBlank())
+            .put("version", installed)
+            .put("latest", latest)
+            .put("updateAvailable", latest.isNotEmpty() && isNewer(latest, installed))
+            .put("versions", versions)
+            .put("fwReady", fwFile.exists())
+            .put("fsReady", fsFile.exists())
+            .put("busy", busy.get())
+    }
+
+    /** True when version a is newer than b. Compares the numbers in each string ("demo-0.1.6" > "demo-0.1.5"). */
+    fun isNewer(a: String, b: String): Boolean {
+        if (b.isEmpty()) return true
+        val x = Regex("\\d+").findAll(a).map { it.value.toLong() }.toList()
+        val y = Regex("\\d+").findAll(b).map { it.value.toLong() }.toList()
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = (x.getOrElse(i) { 0L }) - (y.getOrElse(i) { 0L })
+            if (d != 0L) return d > 0
+        }
+        return false
+    }
+
+    /** Top-level entry when wanted is null or the latest; otherwise the matching item in "releases". */
+    private fun pickRelease(mf: JSONObject, wanted: String?): JSONObject {
+        val top = mf.optString("version", "")
+        if (wanted.isNullOrBlank() || wanted == top) return mf
+        val arr = mf.optJSONArray("releases") ?: throw IllegalStateException("Manifest ไม่มีรายการเวอร์ชันเก่า")
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            if (r.optString("version") == wanted) return r
+        }
+        throw IllegalStateException("ไม่พบเวอร์ชัน $wanted ในเซิร์ฟเวอร์")
+    }
 
     private fun ev(phase: String, pct: Int, msg: String) {
         emit(JSONObject().put("phase", phase).put("pct", pct).put("msg", msg))
@@ -56,14 +98,18 @@ class OtaManager(
             c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun check() {
+    /** wanted = null installs the latest; a version string installs that release (upgrade or downgrade). */
+    fun check(wanted: String? = null) {
         if (BuildConfig.MB_OTA_URL.isBlank()) { ev("error", 0, "ยังไม่ได้ตั้งค่า URL อัปเดต"); return }
         if (!busy.compareAndSet(false, true)) return
         pool.execute {
             try {
                 val net = internetNetwork() ?: throw IllegalStateException("ไม่มีอินเทอร์เน็ต (เปิด 4G/5G ก่อน)")
                 ev("check", 2, "กำลังตรวจเวอร์ชัน")
-                val mf = JSONObject(httpText(net, BuildConfig.MB_OTA_URL))
+                val text = httpText(net, BuildConfig.MB_OTA_URL)
+                val root = JSONObject(text)
+                prefs.edit().putString("manifest", text).apply()
+                val mf = pickRelease(root, wanted)
                 val version = mf.optString("version", "")
                 val jobs = listOf(
                     Triple("filesystem", mf.optJSONObject("filesystem"), fsFile),

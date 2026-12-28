@@ -43,8 +43,34 @@ class NativeBridge(
     @JavascriptInterface
     fun otaCheck() = ota.check()
 
+    /** Download a specific release from the manifest (newer or older: downgrade / rollback). */
+    @JavascriptInterface
+    fun otaCheckVersion(version: String) = ota.check(version.trim())
+
     @JavascriptInterface
     fun otaPush() = ota.push()
+
+    /** Best profile for an ECM ID + image size. Returns JSON {confidence, profile, candidates}. */
+    @JavascriptInterface
+    fun profileMatch(ecmId: String, sizeBytes: String): String = runCatching {
+        EcuProfiles.match(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L).toString()
+    }.getOrElse { "{\"confidence\":\"none\"}" }
+
+    /** Record a connection (auto on each new ECM ID, and again when the user names the car). Returns the stored row. */
+    @JavascriptInterface
+    fun profileLearn(ecmId: String, sizeBytes: String, model: String, year: String, ecuCode: String): String = runCatching {
+        EcuProfiles.learn(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L, model, year, ecuCode).toString()
+    }.getOrElse { "{\"error\":\"${(it.message ?: "learn failed").replace("\"", "'")}\"}" }
+
+    /** Save all learned profiles to Downloads/MotorBoy so they can be sent to the repository. */
+    @JavascriptInterface
+    fun profileExport(): String = runCatching {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        val text = EcuProfiles.learnedText(ctx)
+        val where = save("ecu_profiles_learned_$stamp.json") { it.write(text.toByteArray(Charsets.UTF_8)) }
+        runUi { Toast.makeText(ctx, "ส่งออกแล้ว: $where", Toast.LENGTH_LONG).show() }
+        where
+    }.getOrElse { "error: ${it.message}" }
 
     /** Download a file from the ECU (with the secret header) into Downloads/MotorBoy. */
     @JavascriptInterface

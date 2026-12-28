@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "note": "Seed profiles shipped with the app. Fields: ecmId (hex, as shown by the box as link.id), model, year, ecuCode, sizeBytes, checksumOffset, checksumAlgo. null = not known yet. Add verified rows here; learned rows are kept on the phone and exported from the app.",
+  "profiles": []
+}

@@ -104,6 +104,7 @@ button{font:inherit;color:inherit}
 .btn-red{border-color:var(--red);color:#fff;background:linear-gradient(180deg,rgba(255,42,75,.35),rgba(255,42,75,.15));box-shadow:0 0 18px rgba(255,42,75,.45)}
 .btn-cy{border-color:var(--cy);color:#00131a;background:linear-gradient(180deg,#34f5ff,#00c8d6);box-shadow:0 0 18px rgba(0,240,255,.35)}
 .btn-out{border-color:var(--cy);color:var(--cy);background:transparent}
+.sel{width:100%;min-height:44px;border-radius:8px;border:1px solid var(--cy);background:#07111c;color:var(--txt);font:600 14px var(--mono);padding:8px;margin:6px 0 8px}
 .btn-out-red{border-color:var(--red);color:var(--red);background:transparent}
 .btn:not(:disabled):active{filter:brightness(1.25)}
 
@@ -233,11 +234,29 @@ button{font:inherit;color:inherit}
       <div id="file-badges"></div>
     </div>
 
+    <div class="card hide" id="prof-card">
+      <div class="lbl">โปรไฟล์ ECU · จับคู่อัตโนมัติ (แอป)</div>
+      <div class="desc mono">ECM ID: <span id="prof-ecm">—</span></div>
+      <div class="desc mono">ขนาดไฟล์: <span id="prof-size">—</span></div>
+      <div class="desc" id="prof-match">เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์</div>
+      <label class="lbl" for="prof-model">ชื่อรุ่นรถ (ถ้ารู้)</label>
+      <input id="prof-model" class="sel" type="text" maxlength="40" placeholder="เช่น Honda Civic 2001">
+      <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
+      <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
+      <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
+      <div class="desc mono" id="prof-msg"></div>
+    </div>
+
     <div class="card hide" id="ota-card">
       <div class="lbl">OTA · อัปเดตผ่านแอป</div>
       <div class="desc" id="ota-note">ยังไม่ได้ตรวจ</div>
       <div class="desc mono" id="ota-prog"></div>
       <button class="btn btn-out" id="btn-ota-check" type="button">ตรวจไฟล์อัปเดต</button>
+      <label class="lbl" for="ota-ver">เลือกเวอร์ชัน (ใหม่หรือย้อนกลับ)</label>
+      <select id="ota-ver" class="sel" aria-label="เลือกเวอร์ชันเฟิร์มแวร์"></select>
+      <div class="desc" id="ota-warn"></div>
+      <button class="btn btn-out" id="btn-ota-get" type="button" disabled>ดาวน์โหลดเวอร์ชันที่เลือก</button>
       <button class="btn btn-cy" id="btn-ota-push" type="button" disabled>ส่งอัปเดตเข้า ECU</button>
     </div>
 
@@ -819,21 +838,108 @@ function renderChecksum(info) {
     : 'Checksum ไม่ผ่าน กด FIX เพื่อคำนวณค่าที่ offset ท้ายไฟล์ใหม่ (แก้เฉพาะไฟล์ที่อัปโหลด)';
 }
 
+/* ---------- ECU profile (Android app only) ----------
+ * Every new ECM ID seen while connected is recorded automatically (seen counter, size, time),
+ * so real connections are never thrown away. The user can name the car; the name is stored with the same row.
+ * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
+let profKey = '';
+let profLast = null;  // last status seen by profileRender (used by the save button)
+function profBridge(fn, ...args) {
+  try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
+}
+function profileRender(s) {
+  const card = $('prof-card');
+  if (!card || card.classList.contains('hide')) return;
+  profLast = s;
+  const l = s.link || {}, f = s.files || {};
+  const ecm = l.id || '';
+  const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+  $('prof-ecm').textContent = ecm ? ecm.match(/.{1,2}/g).join(' ') : '—';
+  $('prof-size').textContent = size ? (size / 1024) + ' KB' : 'ยังไม่มีไฟล์';
+  $('btn-prof-save').disabled = !ecm;
+  if (!ecm) { $('prof-match').textContent = 'เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์'; return; }
+  const key = ecm + '|' + size;
+  if (l.ecu && key !== profKey) {
+    profKey = key;
+    profBridge('profileLearn', ecm, String(size), '', '', '');
+  }
+  const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  const p = m.profile;
+  if (!p) {
+    $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
+  } else {
+    const how = m.confidence === 'size' ? 'ตรงทั้ง ECM และขนาดไฟล์' : 'ตรงเฉพาะ ECM (ขนาดไฟล์ยังไม่ตรง)';
+    const off = (p.checksumOffset === null || p.checksumOffset === undefined) ? 'ยังไม่ทราบ' : p.checksumOffset;
+    $('prof-match').textContent = how + ' · รุ่น: ' + (p.model || '—') + ' · ปี: ' + (p.year || '—') +
+      ' · รหัสกล่อง: ' + (p.ecuCode || '—') + ' · Checksum offset: ' + off + ' · เคยเชื่อมต่อ ' + (p.seen || 0) + ' ครั้ง';
+  }
+}
+function initNativeProfile() {
+  $('prof-card').classList.remove('hide');
+  $('btn-prof-save').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    const f = (profLast && profLast.files) || {};
+    const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+    const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
+    $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
+    profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-export').addEventListener('click', () => {
+    const where = window.MotorBoyNative.profileExport();
+    $('prof-msg').textContent = where && !where.startsWith('error') ? 'ส่งออกแล้ว: ' + where : 'ส่งออกไม่สำเร็จ ' + where;
+  });
+}
+
 /* ---------- OTA (Android app only; the APK provides window.MotorBoyNative) ----------
  * The APK calls window.MOTORBOY.PROJECT.GARAGE.nativeEvent('ota', json) for progress. */
 let otaTimer = null;
 function otaInfo() {
   try { return JSON.parse(window.MotorBoyNative.otaInfo()); } catch (e) { return null; }
 }
+/* Version picker: the server keeps the newest 5 releases; any of them can be installed.
+ * Installing an older one is a downgrade and may not match settings written by a newer build. */
+function otaVersionChanged() {
+  const sel = $('ota-ver');
+  const v = sel.value;
+  const cur = otaInfo() ? otaInfo().version : '';
+  const older = !!v && !!cur && v !== cur && otaIsOlder(v, cur);
+  $('ota-warn').textContent = older ? 'ย้อนกลับเป็น ' + v + ' (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่) การตั้งค่าที่เขียนด้วยเวอร์ชันใหม่อาจใช้ไม่ได้' : '';
+  $('btn-ota-get').disabled = !v || S.otaRunning || jobRunning();
+}
+function otaIsOlder(a, b) {
+  const x = (a.match(/\d+/g) || []).map(Number), y = (b.match(/\d+/g) || []).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d < 0;
+  }
+  return false;
+}
 function otaRender(i) {
   if (!i) return;
   const parts = [];
   if (!i.enabled) parts.push('ยังไม่ได้ตั้งค่า URL อัปเดต (MB_OTA_URL)');
-  else if (i.version) parts.push('เวอร์ชันที่โหลดไว้: ' + i.version);
+  else if (i.version) parts.push('เวอร์ชันที่ติดตั้ง: ' + i.version);
+  if (i.updateAvailable) parts.push('มีเวอร์ชันใหม่: ' + i.latest);
   if (i.fwReady) parts.push('Firmware พร้อม');
   if (i.fsReady) parts.push('UI พร้อม');
   $('ota-note').textContent = parts.join(' · ') || 'ยังไม่มีไฟล์อัปเดต';
   $('btn-ota-check').disabled = !i.enabled || S.otaRunning;
+  // rebuild the version list only when it changes, so the user's selection is kept
+  const sel = $('ota-ver');
+  const list = (i.versions || []).join('|');
+  if (sel.dataset.list !== list) {
+    sel.dataset.list = list;
+    sel.innerHTML = '';
+    (i.versions || []).forEach(v => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = v + (v === i.version ? ' (ติดตั้งอยู่)' : v === i.latest ? ' (ล่าสุด)' : '');
+      sel.appendChild(o);
+    });
+    if (i.version && (i.versions || []).includes(i.version)) sel.value = i.version;
+    otaVersionChanged();
+  }
   $('btn-ota-push').disabled = !(i.fwReady || i.fsReady) || S.otaRunning || jobRunning();
 }
 function onOtaEvent(e) {
@@ -854,6 +960,18 @@ function initNativeOta() {
   otaRender(otaInfo());
   $('btn-ota-check').addEventListener('click', () => {
     log('OTA: ตรวจไฟล์อัปเดต', 'w'); window.MotorBoyNative.otaCheck(); otaRender(otaInfo());
+  });
+  $('ota-ver').addEventListener('change', otaVersionChanged);
+  $('btn-ota-get').addEventListener('click', () => {
+    const v = $('ota-ver').value;
+    if (!v) return;
+    const cur = (otaInfo() || {}).version || '';
+    const msg = otaIsOlder(v, cur)
+      ? 'ย้อนกลับไป ' + v + '? (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่)'
+      : 'ดาวน์โหลดเวอร์ชัน ' + v + '?';
+    if (!confirm(msg)) return;
+    S.otaRunning = true; log('OTA: ดาวน์โหลด ' + v, 'w');
+    window.MotorBoyNative.otaCheckVersion(v); otaRender(otaInfo());
   });
   $('btn-ota-push').addEventListener('click', () => {
     if (!confirm('ส่งอัปเดตเข้า ECU ตอนนี้? ห้ามปิดสวิตช์กุญแจระหว่างอัปเดต')) return;
@@ -926,6 +1044,7 @@ async function pollStatus() {
     }
     renderJob(s.job);
     updateSafety();
+    profileRender(s);
   } catch (e) {
     if (e.status === 401 || e.status === 403) {
       setPill('off', 'TOKEN ไม่ถูกต้อง');
@@ -983,7 +1102,7 @@ function init() {
   log('MotorBoy DocTor S.1 · K-Line ECU · ' + (hasNative ? 'เปิดในแอป' : 'เปิดในเบราว์เซอร์'));
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
-  if (window.MotorBoyNative) { initNativeOta(); }
+  if (window.MotorBoyNative) { initNativeOta(); initNativeProfile(); }
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));

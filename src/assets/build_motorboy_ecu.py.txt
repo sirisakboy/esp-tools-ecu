@@ -528,6 +528,12 @@ dependencies {
     </application>
 </manifest>
 ''',
+    'Android_App_Kotlin/app/src/main/assets/ecu_profiles.json': r'''{
+  "schema": 1,
+  "note": "Seed profiles shipped with the app. Fields: ecmId (hex, as shown by the box as link.id), model, year, ecuCode, sizeBytes, checksumOffset, checksumAlgo. null = not known yet. Add verified rows here; learned rows are kept on the phone and exported from the app.",
+  "profiles": []
+}
+''',
     'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/CredentialStore.kt': r'''package com.motorboy.ecu
 
 import android.content.Context
@@ -659,6 +665,112 @@ object Ecu {
         conn.readTimeout = readTimeout
         return conn
     }
+}
+''',
+    'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/EcuProfiles.kt': r'''package com.motorboy.ecu
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * ECU profile store.
+ *
+ * Two sources:
+ *  - seed:    assets/ecu_profiles.json (shipped with the app, verified rows only)
+ *  - learned: filesDir/ecu_profiles_learned.json (written automatically on every real connection)
+ *
+ * Matching uses the ECM ID the box reads (status link.id) and the image size:
+ *  - "size": same ECM ID and same file size  (strongest)
+ *  - "ecm":  same ECM ID only
+ *  - "none": nothing known yet
+ *
+ * checksumOffset / checksumAlgo are stored for the future auto checksum fix. Nothing writes to the ECU from here.
+ * Every connection is recorded (seen counter, lastSeen), so the data is kept even before the user names the car.
+ */
+object EcuProfiles {
+    private const val LEARNED = "ecu_profiles_learned.json"
+
+    private fun norm(s: String) = s.trim().uppercase()
+
+    private fun readSeed(ctx: Context): JSONArray =
+        runCatching {
+            ctx.assets.open("ecu_profiles.json").bufferedReader().use { JSONObject(it.readText()).optJSONArray("profiles") }
+        }.getOrNull() ?: JSONArray()
+
+    private fun learnedFile(ctx: Context) = File(ctx.filesDir, LEARNED)
+
+    private fun readLearned(ctx: Context): JSONObject {
+        val f = learnedFile(ctx)
+        val root = if (f.exists()) runCatching { JSONObject(f.readText()) }.getOrNull() else null
+        return root ?: JSONObject().put("schema", 1).put("profiles", JSONArray())
+    }
+
+    private fun all(ctx: Context): List<JSONObject> {
+        val out = mutableListOf<JSONObject>()
+        val seed = readSeed(ctx)
+        for (i in 0 until seed.length()) seed.optJSONObject(i)?.let { out.add(it) }
+        val learned = readLearned(ctx).optJSONArray("profiles") ?: JSONArray()
+        for (i in 0 until learned.length()) learned.optJSONObject(i)?.let { out.add(it) }
+        return out
+    }
+
+    /** Best match for this ECU. sizeBytes = 0 when no image is available yet. */
+    fun match(ctx: Context, ecmId: String, sizeBytes: Long): JSONObject {
+        val id = norm(ecmId)
+        val res = JSONObject().put("confidence", "none").put("profile", JSONObject.NULL).put("candidates", 0)
+        if (id.isEmpty()) return res
+        val same = all(ctx).filter { norm(it.optString("ecmId")) == id }
+        res.put("candidates", same.size)
+        if (same.isEmpty()) return res
+        val sized = if (sizeBytes > 0) same.firstOrNull { it.optLong("sizeBytes", 0) == sizeBytes } else null
+        return if (sized != null) res.put("confidence", "size").put("profile", sized)
+        else res.put("confidence", "ecm").put("profile", same.first())
+    }
+
+    /**
+     * Record one connection. Upserts by ECM ID + size: a seen-counter goes up and any non-empty
+     * model / year / ecuCode the user typed replaces the old value. Returns the stored row.
+     */
+    @Synchronized
+    fun learn(ctx: Context, ecmId: String, sizeBytes: Long, model: String, year: String, ecuCode: String): JSONObject {
+        val id = norm(ecmId)
+        require(id.isNotEmpty()) { "ไม่มี ECM ID" }
+        val root = readLearned(ctx)
+        val arr = root.optJSONArray("profiles") ?: JSONArray()
+        val now = System.currentTimeMillis()
+        var row: JSONObject? = null
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            if (norm(r.optString("ecmId")) == id && r.optLong("sizeBytes", 0) == sizeBytes) { row = r; break }
+        }
+        if (row == null) {
+            row = JSONObject()
+                .put("ecmId", id)
+                .put("sizeBytes", sizeBytes)
+                .put("sizeKB", sizeBytes / 1024)
+                .put("model", "")
+                .put("year", "")
+                .put("ecuCode", "")
+                .put("checksumOffset", JSONObject.NULL)
+                .put("checksumAlgo", JSONObject.NULL)
+                .put("source", "learned")
+                .put("seen", 0)
+                .put("firstSeen", now)
+            arr.put(row)
+        }
+        if (model.isNotBlank()) row.put("model", model.trim())
+        if (year.isNotBlank()) row.put("year", year.trim())
+        if (ecuCode.isNotBlank()) row.put("ecuCode", ecuCode.trim().uppercase())
+        row.put("seen", row.optInt("seen", 0) + 1).put("lastSeen", now)
+        root.put("profiles", arr)
+        learnedFile(ctx).writeText(root.toString(2))
+        return row
+    }
+
+    /** Learned rows as text, for export to Downloads. */
+    fun learnedText(ctx: Context): String = readLearned(ctx).toString(2)
 }
 ''',
     'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/MainActivity.kt': r'''package com.motorboy.ecu
@@ -1147,8 +1259,34 @@ class NativeBridge(
     @JavascriptInterface
     fun otaCheck() = ota.check()
 
+    /** Download a specific release from the manifest (newer or older: downgrade / rollback). */
+    @JavascriptInterface
+    fun otaCheckVersion(version: String) = ota.check(version.trim())
+
     @JavascriptInterface
     fun otaPush() = ota.push()
+
+    /** Best profile for an ECM ID + image size. Returns JSON {confidence, profile, candidates}. */
+    @JavascriptInterface
+    fun profileMatch(ecmId: String, sizeBytes: String): String = runCatching {
+        EcuProfiles.match(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L).toString()
+    }.getOrElse { "{\"confidence\":\"none\"}" }
+
+    /** Record a connection (auto on each new ECM ID, and again when the user names the car). Returns the stored row. */
+    @JavascriptInterface
+    fun profileLearn(ecmId: String, sizeBytes: String, model: String, year: String, ecuCode: String): String = runCatching {
+        EcuProfiles.learn(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L, model, year, ecuCode).toString()
+    }.getOrElse { "{\"error\":\"${(it.message ?: "learn failed").replace("\"", "'")}\"}" }
+
+    /** Save all learned profiles to Downloads/MotorBoy so they can be sent to the repository. */
+    @JavascriptInterface
+    fun profileExport(): String = runCatching {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        val text = EcuProfiles.learnedText(ctx)
+        val where = save("ecu_profiles_learned_$stamp.json") { it.write(text.toByteArray(Charsets.UTF_8)) }
+        runUi { Toast.makeText(ctx, "ส่งออกแล้ว: $where", Toast.LENGTH_LONG).show() }
+        where
+    }.getOrElse { "error: ${it.message}" }
 
     /** Download a file from the ECU (with the secret header) into Downloads/MotorBoy. */
     @JavascriptInterface
@@ -1212,8 +1350,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Manifest JSON:
  * { "version": "4.1.1",
  *   "firmware":   { "url": "https://.../firmware.bin",   "sha256": "<hex>" },
- *   "filesystem": { "url": "https://.../littlefs.bin",   "sha256": "<hex>" } }
- * Either section may be omitted.
+ *   "filesystem": { "url": "https://.../littlefs.bin",   "sha256": "<hex>" },
+ *   "releases": [ { "version": "4.1.1", "firmware": {...}, "filesystem": {...} }, ... ] }
+ * Either section may be omitted. "releases" lists the newest few versions (the server keeps 5);
+ * the user can install any of them, including an older one (downgrade / rollback).
  */
 class OtaManager(
     private val ctx: Context,
@@ -1228,12 +1368,52 @@ class OtaManager(
     private val fwFile get() = File(dir, "firmware.bin")
     private val fsFile get() = File(dir, "filesystem.bin")
 
-    fun info(): JSONObject = JSONObject()
-        .put("enabled", BuildConfig.MB_OTA_URL.isNotBlank())
-        .put("version", prefs.getString("version", "") ?: "")
-        .put("fwReady", fwFile.exists())
-        .put("fsReady", fsFile.exists())
-        .put("busy", busy.get())
+    /** Versions listed by the last successful manifest check (cached, works offline). */
+    private fun cachedManifest(): JSONObject? =
+        prefs.getString("manifest", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    fun info(): JSONObject {
+        val installed = prefs.getString("version", "") ?: ""
+        val mf = cachedManifest()
+        val latest = mf?.optString("version", "") ?: ""
+        val versions = org.json.JSONArray()
+        mf?.optJSONArray("releases")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.optString("version")?.let { versions.put(it) }
+        }
+        return JSONObject()
+            .put("enabled", BuildConfig.MB_OTA_URL.isNotBlank())
+            .put("version", installed)
+            .put("latest", latest)
+            .put("updateAvailable", latest.isNotEmpty() && isNewer(latest, installed))
+            .put("versions", versions)
+            .put("fwReady", fwFile.exists())
+            .put("fsReady", fsFile.exists())
+            .put("busy", busy.get())
+    }
+
+    /** True when version a is newer than b. Compares the numbers in each string ("demo-0.1.6" > "demo-0.1.5"). */
+    fun isNewer(a: String, b: String): Boolean {
+        if (b.isEmpty()) return true
+        val x = Regex("\\d+").findAll(a).map { it.value.toLong() }.toList()
+        val y = Regex("\\d+").findAll(b).map { it.value.toLong() }.toList()
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = (x.getOrElse(i) { 0L }) - (y.getOrElse(i) { 0L })
+            if (d != 0L) return d > 0
+        }
+        return false
+    }
+
+    /** Top-level entry when wanted is null or the latest; otherwise the matching item in "releases". */
+    private fun pickRelease(mf: JSONObject, wanted: String?): JSONObject {
+        val top = mf.optString("version", "")
+        if (wanted.isNullOrBlank() || wanted == top) return mf
+        val arr = mf.optJSONArray("releases") ?: throw IllegalStateException("Manifest ไม่มีรายการเวอร์ชันเก่า")
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            if (r.optString("version") == wanted) return r
+        }
+        throw IllegalStateException("ไม่พบเวอร์ชัน $wanted ในเซิร์ฟเวอร์")
+    }
 
     private fun ev(phase: String, pct: Int, msg: String) {
         emit(JSONObject().put("phase", phase).put("pct", pct).put("msg", msg))
@@ -1247,14 +1427,18 @@ class OtaManager(
             c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun check() {
+    /** wanted = null installs the latest; a version string installs that release (upgrade or downgrade). */
+    fun check(wanted: String? = null) {
         if (BuildConfig.MB_OTA_URL.isBlank()) { ev("error", 0, "ยังไม่ได้ตั้งค่า URL อัปเดต"); return }
         if (!busy.compareAndSet(false, true)) return
         pool.execute {
             try {
                 val net = internetNetwork() ?: throw IllegalStateException("ไม่มีอินเทอร์เน็ต (เปิด 4G/5G ก่อน)")
                 ev("check", 2, "กำลังตรวจเวอร์ชัน")
-                val mf = JSONObject(httpText(net, BuildConfig.MB_OTA_URL))
+                val text = httpText(net, BuildConfig.MB_OTA_URL)
+                val root = JSONObject(text)
+                prefs.edit().putString("manifest", text).apply()
+                val mf = pickRelease(root, wanted)
                 val version = mf.optString("version", "")
                 val jobs = listOf(
                     Triple("filesystem", mf.optJSONObject("filesystem"), fsFile),
@@ -1811,7 +1995,7 @@ board = nodemcuv2
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.5\"
+    -D MOTORBOY_VERSION=\"demo-0.1.6\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -1928,6 +2112,7 @@ button{font:inherit;color:inherit}
 .btn-red{border-color:var(--red);color:#fff;background:linear-gradient(180deg,rgba(255,42,75,.35),rgba(255,42,75,.15));box-shadow:0 0 18px rgba(255,42,75,.45)}
 .btn-cy{border-color:var(--cy);color:#00131a;background:linear-gradient(180deg,#34f5ff,#00c8d6);box-shadow:0 0 18px rgba(0,240,255,.35)}
 .btn-out{border-color:var(--cy);color:var(--cy);background:transparent}
+.sel{width:100%;min-height:44px;border-radius:8px;border:1px solid var(--cy);background:#07111c;color:var(--txt);font:600 14px var(--mono);padding:8px;margin:6px 0 8px}
 .btn-out-red{border-color:var(--red);color:var(--red);background:transparent}
 .btn:not(:disabled):active{filter:brightness(1.25)}
 
@@ -2057,11 +2242,29 @@ button{font:inherit;color:inherit}
       <div id="file-badges"></div>
     </div>
 
+    <div class="card hide" id="prof-card">
+      <div class="lbl">โปรไฟล์ ECU · จับคู่อัตโนมัติ (แอป)</div>
+      <div class="desc mono">ECM ID: <span id="prof-ecm">—</span></div>
+      <div class="desc mono">ขนาดไฟล์: <span id="prof-size">—</span></div>
+      <div class="desc" id="prof-match">เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์</div>
+      <label class="lbl" for="prof-model">ชื่อรุ่นรถ (ถ้ารู้)</label>
+      <input id="prof-model" class="sel" type="text" maxlength="40" placeholder="เช่น Honda Civic 2001">
+      <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
+      <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
+      <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
+      <div class="desc mono" id="prof-msg"></div>
+    </div>
+
     <div class="card hide" id="ota-card">
       <div class="lbl">OTA · อัปเดตผ่านแอป</div>
       <div class="desc" id="ota-note">ยังไม่ได้ตรวจ</div>
       <div class="desc mono" id="ota-prog"></div>
       <button class="btn btn-out" id="btn-ota-check" type="button">ตรวจไฟล์อัปเดต</button>
+      <label class="lbl" for="ota-ver">เลือกเวอร์ชัน (ใหม่หรือย้อนกลับ)</label>
+      <select id="ota-ver" class="sel" aria-label="เลือกเวอร์ชันเฟิร์มแวร์"></select>
+      <div class="desc" id="ota-warn"></div>
+      <button class="btn btn-out" id="btn-ota-get" type="button" disabled>ดาวน์โหลดเวอร์ชันที่เลือก</button>
       <button class="btn btn-cy" id="btn-ota-push" type="button" disabled>ส่งอัปเดตเข้า ECU</button>
     </div>
 
@@ -2643,21 +2846,108 @@ function renderChecksum(info) {
     : 'Checksum ไม่ผ่าน กด FIX เพื่อคำนวณค่าที่ offset ท้ายไฟล์ใหม่ (แก้เฉพาะไฟล์ที่อัปโหลด)';
 }
 
+/* ---------- ECU profile (Android app only) ----------
+ * Every new ECM ID seen while connected is recorded automatically (seen counter, size, time),
+ * so real connections are never thrown away. The user can name the car; the name is stored with the same row.
+ * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
+let profKey = '';
+let profLast = null;  // last status seen by profileRender (used by the save button)
+function profBridge(fn, ...args) {
+  try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
+}
+function profileRender(s) {
+  const card = $('prof-card');
+  if (!card || card.classList.contains('hide')) return;
+  profLast = s;
+  const l = s.link || {}, f = s.files || {};
+  const ecm = l.id || '';
+  const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+  $('prof-ecm').textContent = ecm ? ecm.match(/.{1,2}/g).join(' ') : '—';
+  $('prof-size').textContent = size ? (size / 1024) + ' KB' : 'ยังไม่มีไฟล์';
+  $('btn-prof-save').disabled = !ecm;
+  if (!ecm) { $('prof-match').textContent = 'เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์'; return; }
+  const key = ecm + '|' + size;
+  if (l.ecu && key !== profKey) {
+    profKey = key;
+    profBridge('profileLearn', ecm, String(size), '', '', '');
+  }
+  const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  const p = m.profile;
+  if (!p) {
+    $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
+  } else {
+    const how = m.confidence === 'size' ? 'ตรงทั้ง ECM และขนาดไฟล์' : 'ตรงเฉพาะ ECM (ขนาดไฟล์ยังไม่ตรง)';
+    const off = (p.checksumOffset === null || p.checksumOffset === undefined) ? 'ยังไม่ทราบ' : p.checksumOffset;
+    $('prof-match').textContent = how + ' · รุ่น: ' + (p.model || '—') + ' · ปี: ' + (p.year || '—') +
+      ' · รหัสกล่อง: ' + (p.ecuCode || '—') + ' · Checksum offset: ' + off + ' · เคยเชื่อมต่อ ' + (p.seen || 0) + ' ครั้ง';
+  }
+}
+function initNativeProfile() {
+  $('prof-card').classList.remove('hide');
+  $('btn-prof-save').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    const f = (profLast && profLast.files) || {};
+    const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+    const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
+    $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
+    profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-export').addEventListener('click', () => {
+    const where = window.MotorBoyNative.profileExport();
+    $('prof-msg').textContent = where && !where.startsWith('error') ? 'ส่งออกแล้ว: ' + where : 'ส่งออกไม่สำเร็จ ' + where;
+  });
+}
+
 /* ---------- OTA (Android app only; the APK provides window.MotorBoyNative) ----------
  * The APK calls window.MOTORBOY.PROJECT.GARAGE.nativeEvent('ota', json) for progress. */
 let otaTimer = null;
 function otaInfo() {
   try { return JSON.parse(window.MotorBoyNative.otaInfo()); } catch (e) { return null; }
 }
+/* Version picker: the server keeps the newest 5 releases; any of them can be installed.
+ * Installing an older one is a downgrade and may not match settings written by a newer build. */
+function otaVersionChanged() {
+  const sel = $('ota-ver');
+  const v = sel.value;
+  const cur = otaInfo() ? otaInfo().version : '';
+  const older = !!v && !!cur && v !== cur && otaIsOlder(v, cur);
+  $('ota-warn').textContent = older ? 'ย้อนกลับเป็น ' + v + ' (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่) การตั้งค่าที่เขียนด้วยเวอร์ชันใหม่อาจใช้ไม่ได้' : '';
+  $('btn-ota-get').disabled = !v || S.otaRunning || jobRunning();
+}
+function otaIsOlder(a, b) {
+  const x = (a.match(/\d+/g) || []).map(Number), y = (b.match(/\d+/g) || []).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d < 0;
+  }
+  return false;
+}
 function otaRender(i) {
   if (!i) return;
   const parts = [];
   if (!i.enabled) parts.push('ยังไม่ได้ตั้งค่า URL อัปเดต (MB_OTA_URL)');
-  else if (i.version) parts.push('เวอร์ชันที่โหลดไว้: ' + i.version);
+  else if (i.version) parts.push('เวอร์ชันที่ติดตั้ง: ' + i.version);
+  if (i.updateAvailable) parts.push('มีเวอร์ชันใหม่: ' + i.latest);
   if (i.fwReady) parts.push('Firmware พร้อม');
   if (i.fsReady) parts.push('UI พร้อม');
   $('ota-note').textContent = parts.join(' · ') || 'ยังไม่มีไฟล์อัปเดต';
   $('btn-ota-check').disabled = !i.enabled || S.otaRunning;
+  // rebuild the version list only when it changes, so the user's selection is kept
+  const sel = $('ota-ver');
+  const list = (i.versions || []).join('|');
+  if (sel.dataset.list !== list) {
+    sel.dataset.list = list;
+    sel.innerHTML = '';
+    (i.versions || []).forEach(v => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = v + (v === i.version ? ' (ติดตั้งอยู่)' : v === i.latest ? ' (ล่าสุด)' : '');
+      sel.appendChild(o);
+    });
+    if (i.version && (i.versions || []).includes(i.version)) sel.value = i.version;
+    otaVersionChanged();
+  }
   $('btn-ota-push').disabled = !(i.fwReady || i.fsReady) || S.otaRunning || jobRunning();
 }
 function onOtaEvent(e) {
@@ -2678,6 +2968,18 @@ function initNativeOta() {
   otaRender(otaInfo());
   $('btn-ota-check').addEventListener('click', () => {
     log('OTA: ตรวจไฟล์อัปเดต', 'w'); window.MotorBoyNative.otaCheck(); otaRender(otaInfo());
+  });
+  $('ota-ver').addEventListener('change', otaVersionChanged);
+  $('btn-ota-get').addEventListener('click', () => {
+    const v = $('ota-ver').value;
+    if (!v) return;
+    const cur = (otaInfo() || {}).version || '';
+    const msg = otaIsOlder(v, cur)
+      ? 'ย้อนกลับไป ' + v + '? (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่)'
+      : 'ดาวน์โหลดเวอร์ชัน ' + v + '?';
+    if (!confirm(msg)) return;
+    S.otaRunning = true; log('OTA: ดาวน์โหลด ' + v, 'w');
+    window.MotorBoyNative.otaCheckVersion(v); otaRender(otaInfo());
   });
   $('btn-ota-push').addEventListener('click', () => {
     if (!confirm('ส่งอัปเดตเข้า ECU ตอนนี้? ห้ามปิดสวิตช์กุญแจระหว่างอัปเดต')) return;
@@ -2750,6 +3052,7 @@ async function pollStatus() {
     }
     renderJob(s.job);
     updateSafety();
+    profileRender(s);
   } catch (e) {
     if (e.status === 401 || e.status === 403) {
       setPill('off', 'TOKEN ไม่ถูกต้อง');
@@ -2807,7 +3110,7 @@ function init() {
   log('MotorBoy DocTor S.1 · K-Line ECU · ' + (hasNative ? 'เปิดในแอป' : 'เปิดในเบราว์เซอร์'));
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
-  if (window.MotorBoyNative) { initNativeOta(); }
+  if (window.MotorBoyNative) { initNativeOta(); initNativeProfile(); }
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
@@ -4953,6 +5256,7 @@ button{font:inherit;color:inherit}
 .btn-red{border-color:var(--red);color:#fff;background:linear-gradient(180deg,rgba(255,42,75,.35),rgba(255,42,75,.15));box-shadow:0 0 18px rgba(255,42,75,.45)}
 .btn-cy{border-color:var(--cy);color:#00131a;background:linear-gradient(180deg,#34f5ff,#00c8d6);box-shadow:0 0 18px rgba(0,240,255,.35)}
 .btn-out{border-color:var(--cy);color:var(--cy);background:transparent}
+.sel{width:100%;min-height:44px;border-radius:8px;border:1px solid var(--cy);background:#07111c;color:var(--txt);font:600 14px var(--mono);padding:8px;margin:6px 0 8px}
 .btn-out-red{border-color:var(--red);color:var(--red);background:transparent}
 .btn:not(:disabled):active{filter:brightness(1.25)}
 
@@ -5082,11 +5386,29 @@ button{font:inherit;color:inherit}
       <div id="file-badges"></div>
     </div>
 
+    <div class="card hide" id="prof-card">
+      <div class="lbl">โปรไฟล์ ECU · จับคู่อัตโนมัติ (แอป)</div>
+      <div class="desc mono">ECM ID: <span id="prof-ecm">—</span></div>
+      <div class="desc mono">ขนาดไฟล์: <span id="prof-size">—</span></div>
+      <div class="desc" id="prof-match">เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์</div>
+      <label class="lbl" for="prof-model">ชื่อรุ่นรถ (ถ้ารู้)</label>
+      <input id="prof-model" class="sel" type="text" maxlength="40" placeholder="เช่น Honda Civic 2001">
+      <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
+      <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
+      <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
+      <div class="desc mono" id="prof-msg"></div>
+    </div>
+
     <div class="card hide" id="ota-card">
       <div class="lbl">OTA · อัปเดตผ่านแอป</div>
       <div class="desc" id="ota-note">ยังไม่ได้ตรวจ</div>
       <div class="desc mono" id="ota-prog"></div>
       <button class="btn btn-out" id="btn-ota-check" type="button">ตรวจไฟล์อัปเดต</button>
+      <label class="lbl" for="ota-ver">เลือกเวอร์ชัน (ใหม่หรือย้อนกลับ)</label>
+      <select id="ota-ver" class="sel" aria-label="เลือกเวอร์ชันเฟิร์มแวร์"></select>
+      <div class="desc" id="ota-warn"></div>
+      <button class="btn btn-out" id="btn-ota-get" type="button" disabled>ดาวน์โหลดเวอร์ชันที่เลือก</button>
       <button class="btn btn-cy" id="btn-ota-push" type="button" disabled>ส่งอัปเดตเข้า ECU</button>
     </div>
 
@@ -5668,21 +5990,108 @@ function renderChecksum(info) {
     : 'Checksum ไม่ผ่าน กด FIX เพื่อคำนวณค่าที่ offset ท้ายไฟล์ใหม่ (แก้เฉพาะไฟล์ที่อัปโหลด)';
 }
 
+/* ---------- ECU profile (Android app only) ----------
+ * Every new ECM ID seen while connected is recorded automatically (seen counter, size, time),
+ * so real connections are never thrown away. The user can name the car; the name is stored with the same row.
+ * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
+let profKey = '';
+let profLast = null;  // last status seen by profileRender (used by the save button)
+function profBridge(fn, ...args) {
+  try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
+}
+function profileRender(s) {
+  const card = $('prof-card');
+  if (!card || card.classList.contains('hide')) return;
+  profLast = s;
+  const l = s.link || {}, f = s.files || {};
+  const ecm = l.id || '';
+  const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+  $('prof-ecm').textContent = ecm ? ecm.match(/.{1,2}/g).join(' ') : '—';
+  $('prof-size').textContent = size ? (size / 1024) + ' KB' : 'ยังไม่มีไฟล์';
+  $('btn-prof-save').disabled = !ecm;
+  if (!ecm) { $('prof-match').textContent = 'เชื่อมต่อ ECU เพื่อจับคู่โปรไฟล์'; return; }
+  const key = ecm + '|' + size;
+  if (l.ecu && key !== profKey) {
+    profKey = key;
+    profBridge('profileLearn', ecm, String(size), '', '', '');
+  }
+  const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  const p = m.profile;
+  if (!p) {
+    $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
+  } else {
+    const how = m.confidence === 'size' ? 'ตรงทั้ง ECM และขนาดไฟล์' : 'ตรงเฉพาะ ECM (ขนาดไฟล์ยังไม่ตรง)';
+    const off = (p.checksumOffset === null || p.checksumOffset === undefined) ? 'ยังไม่ทราบ' : p.checksumOffset;
+    $('prof-match').textContent = how + ' · รุ่น: ' + (p.model || '—') + ' · ปี: ' + (p.year || '—') +
+      ' · รหัสกล่อง: ' + (p.ecuCode || '—') + ' · Checksum offset: ' + off + ' · เคยเชื่อมต่อ ' + (p.seen || 0) + ' ครั้ง';
+  }
+}
+function initNativeProfile() {
+  $('prof-card').classList.remove('hide');
+  $('btn-prof-save').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    const f = (profLast && profLast.files) || {};
+    const size = f.dump > 0 ? f.dump : (f.upload > 0 ? f.upload : 0);
+    const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
+    $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
+    profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-export').addEventListener('click', () => {
+    const where = window.MotorBoyNative.profileExport();
+    $('prof-msg').textContent = where && !where.startsWith('error') ? 'ส่งออกแล้ว: ' + where : 'ส่งออกไม่สำเร็จ ' + where;
+  });
+}
+
 /* ---------- OTA (Android app only; the APK provides window.MotorBoyNative) ----------
  * The APK calls window.MOTORBOY.PROJECT.GARAGE.nativeEvent('ota', json) for progress. */
 let otaTimer = null;
 function otaInfo() {
   try { return JSON.parse(window.MotorBoyNative.otaInfo()); } catch (e) { return null; }
 }
+/* Version picker: the server keeps the newest 5 releases; any of them can be installed.
+ * Installing an older one is a downgrade and may not match settings written by a newer build. */
+function otaVersionChanged() {
+  const sel = $('ota-ver');
+  const v = sel.value;
+  const cur = otaInfo() ? otaInfo().version : '';
+  const older = !!v && !!cur && v !== cur && otaIsOlder(v, cur);
+  $('ota-warn').textContent = older ? 'ย้อนกลับเป็น ' + v + ' (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่) การตั้งค่าที่เขียนด้วยเวอร์ชันใหม่อาจใช้ไม่ได้' : '';
+  $('btn-ota-get').disabled = !v || S.otaRunning || jobRunning();
+}
+function otaIsOlder(a, b) {
+  const x = (a.match(/\d+/g) || []).map(Number), y = (b.match(/\d+/g) || []).map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d < 0;
+  }
+  return false;
+}
 function otaRender(i) {
   if (!i) return;
   const parts = [];
   if (!i.enabled) parts.push('ยังไม่ได้ตั้งค่า URL อัปเดต (MB_OTA_URL)');
-  else if (i.version) parts.push('เวอร์ชันที่โหลดไว้: ' + i.version);
+  else if (i.version) parts.push('เวอร์ชันที่ติดตั้ง: ' + i.version);
+  if (i.updateAvailable) parts.push('มีเวอร์ชันใหม่: ' + i.latest);
   if (i.fwReady) parts.push('Firmware พร้อม');
   if (i.fsReady) parts.push('UI พร้อม');
   $('ota-note').textContent = parts.join(' · ') || 'ยังไม่มีไฟล์อัปเดต';
   $('btn-ota-check').disabled = !i.enabled || S.otaRunning;
+  // rebuild the version list only when it changes, so the user's selection is kept
+  const sel = $('ota-ver');
+  const list = (i.versions || []).join('|');
+  if (sel.dataset.list !== list) {
+    sel.dataset.list = list;
+    sel.innerHTML = '';
+    (i.versions || []).forEach(v => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = v + (v === i.version ? ' (ติดตั้งอยู่)' : v === i.latest ? ' (ล่าสุด)' : '');
+      sel.appendChild(o);
+    });
+    if (i.version && (i.versions || []).includes(i.version)) sel.value = i.version;
+    otaVersionChanged();
+  }
   $('btn-ota-push').disabled = !(i.fwReady || i.fsReady) || S.otaRunning || jobRunning();
 }
 function onOtaEvent(e) {
@@ -5703,6 +6112,18 @@ function initNativeOta() {
   otaRender(otaInfo());
   $('btn-ota-check').addEventListener('click', () => {
     log('OTA: ตรวจไฟล์อัปเดต', 'w'); window.MotorBoyNative.otaCheck(); otaRender(otaInfo());
+  });
+  $('ota-ver').addEventListener('change', otaVersionChanged);
+  $('btn-ota-get').addEventListener('click', () => {
+    const v = $('ota-ver').value;
+    if (!v) return;
+    const cur = (otaInfo() || {}).version || '';
+    const msg = otaIsOlder(v, cur)
+      ? 'ย้อนกลับไป ' + v + '? (เวอร์ชันเก่ากว่าที่ติดตั้งอยู่)'
+      : 'ดาวน์โหลดเวอร์ชัน ' + v + '?';
+    if (!confirm(msg)) return;
+    S.otaRunning = true; log('OTA: ดาวน์โหลด ' + v, 'w');
+    window.MotorBoyNative.otaCheckVersion(v); otaRender(otaInfo());
   });
   $('btn-ota-push').addEventListener('click', () => {
     if (!confirm('ส่งอัปเดตเข้า ECU ตอนนี้? ห้ามปิดสวิตช์กุญแจระหว่างอัปเดต')) return;
@@ -5775,6 +6196,7 @@ async function pollStatus() {
     }
     renderJob(s.job);
     updateSafety();
+    profileRender(s);
   } catch (e) {
     if (e.status === 401 || e.status === 403) {
       setPill('off', 'TOKEN ไม่ถูกต้อง');
@@ -5832,7 +6254,7 @@ function init() {
   log('MotorBoy DocTor S.1 · K-Line ECU · ' + (hasNative ? 'เปิดในแอป' : 'เปิดในเบราว์เซอร์'));
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
-  if (window.MotorBoyNative) { initNativeOta(); }
+  if (window.MotorBoyNative) { initNativeOta(); initNativeProfile(); }
   else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
@@ -5998,9 +6420,13 @@ if __name__ == "__main__":
 """Publish the demo firmware into the repository for OTA tests with the MotorBoy app.
 
 Reads MOTORBOY_VERSION from the [env:nodemcuv2_demo] section of platformio.ini, copies
-.pio/build/nodemcuv2_demo/{firmware.bin,littlefs.bin} into firmware/demo/ and writes
-firmware/demo/manifest.json (via make_ota_manifest.py). The app downloads that manifest
-from the raw GitHub URL in gradle.properties (MB_OTA_URL).
+.pio/build/nodemcuv2_demo/{firmware.bin,littlefs.bin} into firmware/demo/releases/<version>/,
+records the release in firmware/demo/releases.json and writes firmware/demo/manifest.json.
+
+Retention: only the newest KEEP_RELEASES versions are kept. Older release folders are
+deleted from the working tree on every publish; the CI commit step (git add firmware/demo)
+then removes them from the repository. The manifest lists the kept versions so the app can
+also install an older one (downgrade) or roll back after an upgrade.
 
 Refuses to change a binary while the version stays the same: the app skips a manifest
 whose version it already has, so the change would never reach the phone.
@@ -6013,14 +6439,18 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
+import hashlib
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 FW = os.path.join(ROOT, "ecu_src", "ESP8266_Firmware")
 BUILD = os.path.join(FW, ".pio", "build", "nodemcuv2_demo")
 OUT = os.path.join(ROOT, "firmware", "demo")
+RELEASES = os.path.join(OUT, "releases")
+HISTORY = os.path.join(OUT, "releases.json")
+KEEP_RELEASES = 5
 
 
 def demo_version():
@@ -6034,10 +6464,62 @@ def demo_version():
     return m.group(1)
 
 
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def legacy_layout():
+    """Old layout: firmware/demo/{manifest.json,firmware.bin,littlefs.bin} with no releases.json.
+    Returns (version, firmware_path, filesystem_path) or None. Reads only; never moves files."""
+    if os.path.isfile(HISTORY):
+        return None
+    old_mf = os.path.join(OUT, "manifest.json")
+    old_fw = os.path.join(OUT, "firmware.bin")
+    if os.path.isfile(old_mf) and os.path.isfile(old_fw):
+        ver = json.load(open(old_mf, encoding="utf-8"))["version"]
+        return ver, old_fw, os.path.join(OUT, "littlefs.bin")
+    return None
+
+
+def adopt_legacy(ver, fw_path, fs_path):
+    """Move the old top-level binaries into releases/<version>/ and record them."""
+    d = os.path.join(RELEASES, ver)
+    os.makedirs(d, exist_ok=True)
+    shutil.move(fw_path, os.path.join(d, "firmware.bin"))
+    if os.path.isfile(fs_path):
+        shutil.move(fs_path, os.path.join(d, "littlefs.bin"))
+    for name in ("manifest.json",):
+        p = os.path.join(OUT, name)
+        if os.path.isfile(p):
+            os.remove(p)
+    return [{"version": ver, "published": None}]
+
+
+def load_history():
+    if os.path.isfile(HISTORY):
+        return json.load(open(HISTORY, encoding="utf-8"))
+    return []
+
+
+def entry_for(ver, base):
+    d = os.path.join(RELEASES, ver)
+    out = {"version": ver}
+    for key, name in (("firmware", "firmware.bin"), ("filesystem", "littlefs.bin")):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            out[key] = {"url": "%s/releases/%s/%s" % (base, ver, name), "sha256": sha256(p)}
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", required=True)
     a = ap.parse_args()
+    base = a.base_url.rstrip("/")
 
     fw_bin = os.path.join(BUILD, "firmware.bin")
     fs_bin = os.path.join(BUILD, "littlefs.bin")
@@ -6046,22 +6528,61 @@ def main():
             sys.exit("missing build output: %s (run pio first)" % p)
 
     version = demo_version()
-    manifest = os.path.join(OUT, "manifest.json")
-    if os.path.isfile(manifest):
-        old = json.load(open(manifest, encoding="utf-8"))
-        old_bin = os.path.join(OUT, "firmware.bin")
-        if old.get("version") == version and os.path.isfile(old_bin) and not filecmp.cmp(old_bin, fw_bin, shallow=False):
-            sys.exit("firmware changed but version is still %s: bump MOTORBOY_VERSION in platformio.ini" % version)
+    # Check everything before touching any file, so a refusal leaves the repo unchanged.
+    legacy = legacy_layout()
+    history = load_history()
+    cur_dir = os.path.join(RELEASES, version)
+    # Both images (sketch and LittleFS UI) are checked: a UI change alone must also bump the version.
+    known = {"firmware.bin": os.path.join(cur_dir, "firmware.bin"), "littlefs.bin": os.path.join(cur_dir, "littlefs.bin")}
+    if legacy and legacy[0] == version:
+        known = {"firmware.bin": legacy[1], "littlefs.bin": legacy[2]}
+    new = {"firmware.bin": fw_bin, "littlefs.bin": fs_bin}
+    for name in new:
+        if os.path.isfile(known[name]) and not filecmp.cmp(known[name], new[name], shallow=False):
+            sys.exit("%s changed but version is still %s: bump MOTORBOY_VERSION in platformio.ini" % (name, version))
+
+    if legacy:
+        history = adopt_legacy(*legacy)
+        print("adopted legacy release %s" % legacy[0])
+    os.makedirs(cur_dir, exist_ok=True)
+    shutil.copy2(fw_bin, os.path.join(cur_dir, "firmware.bin"))
+    shutil.copy2(fs_bin, os.path.join(cur_dir, "littlefs.bin"))
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    history = [h for h in history if h["version"] != version]
+    history.insert(0, {"version": version, "published": now})
+
+    keep = history[:KEEP_RELEASES]
+    drop = history[KEEP_RELEASES:]
+    for h in drop:
+        d = os.path.join(RELEASES, h["version"])
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+            print("removed old release %s" % h["version"])
+    history = keep
+    if os.path.isdir(RELEASES):
+        for name in os.listdir(RELEASES):
+            if name not in {h["version"] for h in history}:
+                shutil.rmtree(os.path.join(RELEASES, name))
+                print("removed stray release folder %s" % name)
 
     os.makedirs(OUT, exist_ok=True)
-    shutil.copy2(fw_bin, os.path.join(OUT, "firmware.bin"))
-    shutil.copy2(fs_bin, os.path.join(OUT, "littlefs.bin"))
-    tool = os.path.join(HERE, "make_ota_manifest.py")
-    subprocess.run([sys.executable, tool, "--version", version, "--base-url", a.base_url,
-                    "--firmware", os.path.join(OUT, "firmware.bin"),
-                    "--filesystem", os.path.join(OUT, "littlefs.bin"),
-                    "--out", manifest], check=True)
-    print("published demo firmware %s to firmware/demo/" % version)
+    with open(HISTORY, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+        f.write("\n")
+
+    releases = [entry_for(h["version"], base) for h in history]
+    latest = releases[0]
+    manifest = {"version": latest["version"]}
+    for key in ("firmware", "filesystem"):
+        if key in latest:
+            manifest[key] = latest[key]
+    manifest["releases"] = releases  # newest first; the app may install any of them
+    with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    print("published demo firmware %s; keeping %d release(s): %s" %
+          (version, len(history), ", ".join(h["version"] for h in history)))
 
 
 if __name__ == "__main__":

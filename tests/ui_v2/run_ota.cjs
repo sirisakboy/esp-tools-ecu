@@ -17,7 +17,7 @@ const check = (n, c) => { if (!c) fails++; console.log((c ? 'PASS ' : 'FAIL ') +
       w.MotorBoyNative = {
         token: () => 'tok', vibrate: () => {}, download: () => {},
         otaInfo: () => JSON.stringify(info),
-        otaCheck: () => calls.push('check'), otaPush: () => calls.push('push'),
+        otaCheck: () => calls.push('check'), otaPush: () => calls.push('push'), otaCheckVersion: (v) => calls.push('check:' + v),
       };
     },
   });
@@ -42,6 +42,22 @@ const check = (n, c) => { if (!c) fails++; console.log((c ? 'PASS ' : 'FAIL ') +
   hook('ota', JSON.stringify({ phase: 'done', msg: 'อัปเดตเสร็จ' }));
   await sleep(50);
   check('done event shows completion', q('ota-prog').textContent.includes('อัปเดตเสร็จ'));
+  // ---- version picker: upgrade/downgrade list from the cached manifest
+  info = { enabled: true, version: 'demo-0.1.7', latest: 'demo-0.2.0', updateAvailable: true,
+           versions: ['demo-0.2.0', 'demo-0.1.9', 'demo-0.1.8', 'demo-0.1.7', 'demo-0.1.6'], fwReady: false, fsReady: false };
+  hook('ota', JSON.stringify({ phase: 'done', msg: 'x' }));
+  await sleep(50);
+  const opts = [...q('ota-ver').options].map(o => o.value);
+  check('version list shows the 5 kept releases', opts.length === 5 && opts[4] === 'demo-0.1.6');
+  check('installed version is selected', q('ota-ver').value === 'demo-0.1.7');
+  check('update notice names the newest version', q('ota-note').textContent.includes('มีเวอร์ชันใหม่: demo-0.2.0'));
+  q('ota-ver').value = 'demo-0.1.6'; q('ota-ver').dispatchEvent(new w.Event('change'));
+  check('older pick shows the downgrade warning', q('ota-warn').textContent.includes('ย้อนกลับ'));
+  check('get button enabled for the pick', q('btn-ota-get').disabled === false);
+  q('btn-ota-get').click();
+  check('get calls otaCheckVersion with the pick', calls.includes('check:demo-0.1.6'));
+  q('ota-ver').value = 'demo-0.2.0'; q('ota-ver').dispatchEvent(new w.Event('change'));
+  check('newer pick has no downgrade warning', q('ota-warn').textContent === '');
   w.close();
   console.log(fails ? 'RESULT FAILURES=' + fails : 'RESULT ALL PASS');
   process.exit(fails ? 1 : 0);
