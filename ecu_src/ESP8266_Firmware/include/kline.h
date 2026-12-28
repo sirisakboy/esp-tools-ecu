@@ -56,7 +56,10 @@ class KLine {
   }
 
   // Build + send a frame, then read ECU answer. out = payload without header/len/checksum.
-  bool request(uint8_t cmd, const uint8_t* data, size_t n, uint8_t* out, size_t& outLen,
+  // out is a fixed-size array: its length is the capacity, so an oversized ECU
+  // answer is rejected instead of overrunning the caller's buffer (H4).
+  template <size_t N>
+  bool request(uint8_t cmd, const uint8_t* data, size_t n, uint8_t (&out)[N], size_t& outLen,
                uint32_t timeoutMs = cfg::RESP_TIMEOUT_MS, uint8_t hdr = cfg::ECU_ADDR) {
     outLen = 0;
     if (n > 240) return false;
@@ -66,7 +69,7 @@ class KLine {
     f[2] = cmd;
     if (n) memcpy(f + 3, data, n);
     f[3 + n] = checksum(f, 3 + n);
-    return exchange(f, 4 + n, out, outLen, timeoutMs);
+    return exchange(f, 4 + n, out, N, outLen, timeoutMs);
   }
 
   // Full ECU initialisation: wake + FE 04 72 8C + 72 05 00 F0 99
@@ -78,7 +81,7 @@ class KLine {
     // 1) FE 04 72 8C   -> 02 04 00 FA
     uint8_t f1[4] = {cfg::INIT_ADDR, 0x04, cfg::ECU_ADDR, 0};
     f1[3] = checksum(f1, 3);
-    if (!exchange(f1, 4, out, n, 400)) return false;
+    if (!exchange(f1, 4, out, sizeof(out), n, 400)) return false;
     // 2) 72 05 00 F0 99 -> ECU identification
     const uint8_t d[1] = {0xF0};
     if (!request(cfg::CMD_ID_REQ, d, 1, out, n, 300)) return false;
@@ -89,7 +92,7 @@ class KLine {
 
   // Read a live table (0x11 / 0x17). out receives the data bytes after [cmd, table].
   bool readTable(uint8_t table, uint8_t* out, size_t& len) {
-    uint8_t p[96];
+    uint8_t p[96];  // answer > 96 bytes is rejected by request()
     size_t n = 0;
     len = 0;
     if (!request(cfg::CMD_TABLE, &table, 1, p, n)) return false;
@@ -130,7 +133,7 @@ class KLine {
     return true;
   }
 
-  bool exchange(const uint8_t* f, size_t len, uint8_t* out, size_t& outLen, uint32_t timeoutMs) {
+  bool exchange(const uint8_t* f, size_t len, uint8_t* out, size_t cap, size_t& outLen, uint32_t timeoutMs) {
     uint32_t t0 = millis();
     drainRx();
     for (size_t i = 0; i < len; i++) {
@@ -151,7 +154,6 @@ class KLine {
       }
     }
     uint8_t r[250];
-    uint8_t b;
     if (!readByte(r[0], timeoutMs)) { stats.err++; return false; }
     if (!readByte(r[1], cfg::BYTE_TIMEOUT_MS)) { stats.err++; return false; }
     size_t total = r[1];
@@ -159,11 +161,11 @@ class KLine {
     for (size_t i = 2; i < total; i++) {
       if (!readByte(r[i], cfg::BYTE_TIMEOUT_MS)) { stats.err++; return false; }
     }
-    (void)b;
     uint8_t sum = 0;
     for (size_t i = 0; i < total; i++) sum += r[i];
     if (sum != 0 || r[0] != cfg::ECU_REPLY) { stats.err++; return false; }
     outLen = total - 3;
+    if (outLen > cap) { stats.err++; outLen = 0; return false; }  // H4: never overrun the caller
     memcpy(out, r + 2, outLen);
     uint32_t now = millis();
     stats.ok++;

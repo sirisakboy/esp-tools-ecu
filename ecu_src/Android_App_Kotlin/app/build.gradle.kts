@@ -16,9 +16,6 @@ android {
         versionCode = 41
         versionName = "@@VERSION@@"
 
-        buildConfigField("String", "MB_SSID", "\"${prop("MB_SSID")}\"")
-        buildConfigField("String", "MB_PASS", "\"${prop("MB_PASS")}\"")
-        buildConfigField("String", "MB_TOKEN", "\"${prop("MB_TOKEN")}\"")
         buildConfigField("String", "MB_OTA_URL", "\"${prop("MB_OTA_URL")}\"")
     }
 

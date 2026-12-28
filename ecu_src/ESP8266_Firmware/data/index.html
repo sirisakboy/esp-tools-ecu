@@ -2,122 +2,1005 @@
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0A0A12">
-<title>MotorBoy ECU Garage</title>
-<link rel="stylesheet" href="central.css">
-<link rel="stylesheet" href="skin-garage.css">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090c10">
+<meta name="color-scheme" content="dark">
+<title>MotorBoy DocTor S.1 · K-Line ECU</title>
+<style>
+:root{
+  --bg:#090c10; --card:#11161f; --line:#1e2838;
+  --cy:#00f0ff; --red:#ff2a4b; --amb:#ffb800; --grn:#00e676;
+  --txt:#d8e2f0; --dim:#6b7a90;
+  --mono:Consolas,"Courier New",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Thai",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{
+  background-color:var(--bg);
+  background-image:
+    repeating-linear-gradient(45deg,rgba(255,255,255,.012) 0 2px,transparent 2px 4px),
+    linear-gradient(rgba(0,240,255,.035) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(0,240,255,.035) 1px,transparent 1px);
+  background-size:auto,24px 24px,24px 24px;
+  color:var(--txt);font:14px/1.4 var(--sans);-webkit-tap-highlight-color:transparent;
+  padding:64px 0 86px;
+}
+button{font:inherit;color:inherit}
+.mono{font-family:var(--mono)}
+.wrap{max-width:520px;margin:0 auto;padding:0 12px}
+
+/* top bar */
+.top{position:fixed;top:0;left:0;right:0;z-index:10;height:52px;display:flex;align-items:center;justify-content:space-between;
+  padding:0 14px;background:rgba(9,12,16,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
+.top{gap:10px}
+.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.pill{white-space:nowrap;flex:0 0 auto;max-width:55%;min-width:0;overflow:hidden}
+.brand b{color:var(--cy)}
+.pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);border-radius:999px;
+  padding:6px 12px;font:600 11px var(--mono);letter-spacing:.08em;cursor:pointer}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}
+.pill.on .dot{background:var(--grn);box-shadow:0 0 8px var(--grn);animation:pulse 1.6s infinite}
+.pill.wait .dot{background:var(--amb);animation:pulse 1s infinite}
+.pill.off .dot{background:var(--red)}
+.pill.demo .dot{background:var(--cy);box-shadow:0 0 8px var(--cy);animation:pulse 2s infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px;gap:8px} }
+/* 320-360 px phones: keep brand + status pill on one row without overlapping */
+@media (max-width:360px){ .brand{font-size:10px;letter-spacing:0} .pill{font-size:9px;padding:4px 7px;gap:5px} .pill .dot{width:6px;height:6px} .top{padding:0 8px;gap:6px} }
+
+/* bottom tabs */
+.tabs{position:fixed;bottom:0;left:0;right:0;z-index:10;display:grid;grid-template-columns:repeat(4,1fr);
+  background:rgba(9,12,16,.96);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+.tab{background:none;border:0;padding:10px 4px 12px;display:flex;flex-direction:column;align-items:center;gap:4px;
+  color:var(--dim);font:700 10px var(--mono);letter-spacing:.12em;cursor:pointer;min-height:56px}
+.tab svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:2}
+.tab.act{color:var(--cy);text-shadow:0 0 10px rgba(0,240,255,.5)}
+
+/* cards */
+.card{position:relative;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:12px}
+.card::before{content:"";position:absolute;left:-1px;top:-1px;bottom:-1px;width:3px;background:var(--cy);border-radius:8px 0 0 8px}
+.card.warn::before{background:var(--amb)} .card.crit::before{background:var(--red)} .card.ok::before{background:var(--grn)}
+.lbl{font-size:10px;letter-spacing:.14em;color:var(--dim);text-transform:uppercase;font-weight:700}
+.val{font:700 26px var(--mono);margin-top:4px;color:var(--cy);text-shadow:0 0 12px rgba(0,240,255,.25)}
+.val small{font-size:12px;color:var(--dim);font-weight:600;margin-left:4px}
+.na{color:var(--dim)!important;text-shadow:none!important;font-size:18px}
+.bar{height:6px;background:#0b0f15;border:1px solid var(--line);border-radius:4px;overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cy),#7af7ff);transition:width .25s}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.grid2 .card{margin:0}
+
+/* telemetry */
+.hero{text-align:center;padding:12px 14px 10px}
+.gauge{width:100%;max-width:340px;display:block;margin:0 auto}
+.rpm{font:800 44px var(--mono);margin-top:-30px;letter-spacing:.02em;color:var(--cy);text-shadow:0 0 18px rgba(0,240,255,.35)}
+.rpm small{font-size:12px;color:var(--dim);letter-spacing:.14em;margin-left:6px}
+.strip{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;border-top:1px solid var(--line);padding-top:10px}
+.strip div{text-align:center}
+.strip .val{font-size:18px}
+.nosig{display:none;margin-top:8px;color:var(--amb);font:600 12px var(--mono);letter-spacing:.08em}
+.nosig.show{display:block}
+
+/* dtc */
+.hdr{display:flex;justify-content:space-between;align-items:center;margin:4px 2px 10px}
+.count{font:800 22px var(--mono)}
+.count.hot{color:var(--red);text-shadow:0 0 12px rgba(255,42,75,.45)}
+.dtc{border-left:3px solid var(--line)}
+.dtc.current{border-left-color:var(--red)} .dtc.stored{border-left-color:var(--amb)} .dtc.clean{border-left-color:var(--grn)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.badge{font:700 10px var(--mono);letter-spacing:.1em;padding:3px 8px;border-radius:4px;border:1px solid}
+.badge.red{color:var(--red);border-color:var(--red);background:rgba(255,42,75,.1)}
+.badge.amb{color:var(--amb);border-color:var(--amb);background:rgba(255,184,0,.1)}
+.badge.grn{color:var(--grn);border-color:var(--grn);background:rgba(0,230,118,.1)}
+.badge.cy{color:var(--cy);border-color:var(--cy);background:rgba(0,240,255,.08)}
+.desc{color:var(--dim);font-size:12px;margin-top:6px}
+
+/* buttons */
+.btn{width:100%;min-height:48px;border-radius:8px;border:1px solid;background:transparent;font:800 13px var(--mono);
+  letter-spacing:.12em;cursor:pointer;margin-top:10px;transition:filter .15s}
+.btn:disabled{opacity:.35;cursor:not-allowed;box-shadow:none!important}
+.btn-red{border-color:var(--red);color:#fff;background:linear-gradient(180deg,rgba(255,42,75,.35),rgba(255,42,75,.15));box-shadow:0 0 18px rgba(255,42,75,.45)}
+.btn-cy{border-color:var(--cy);color:#00131a;background:linear-gradient(180deg,#34f5ff,#00c8d6);box-shadow:0 0 18px rgba(0,240,255,.35)}
+.btn-out{border-color:var(--cy);color:var(--cy);background:transparent}
+.btn-out-red{border-color:var(--red);color:var(--red);background:transparent}
+.btn:not(:disabled):active{filter:brightness(1.25)}
+
+/* flasher */
+.safe{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.safe.lock{border-color:rgba(255,42,75,.5)}
+.safe .big{font:800 18px var(--mono)}
+.safe .big.g{color:var(--grn);text-shadow:0 0 10px rgba(0,230,118,.4)}
+.safe .big.r{color:var(--red);text-shadow:0 0 10px rgba(255,42,75,.45)}
+.drop{display:block;margin-top:10px;border:1px dashed #2a3a50;border-radius:8px;padding:16px;text-align:center;cursor:pointer;background:#0d121a}
+.drop:hover,.drop.over{border-color:var(--cy)}
+.drop input{display:none}
+.stripe{height:14px;margin-top:10px;border-radius:4px;border:1px solid var(--line);background:#0b0f15;overflow:hidden}
+.stripe i{display:block;height:100%;width:0;background:repeating-linear-gradient(45deg,var(--cy) 0 10px,#0096a3 10px 20px);
+  background-size:28px 28px;animation:stripes 1s linear infinite;transition:width .3s}
+@keyframes stripes{to{background-position:28px 0}}
+.term{margin-top:12px;height:180px;overflow:auto;background:#05080c;border:1px solid var(--line);border-radius:8px;
+  padding:10px;font:12px/1.5 var(--mono);color:#9fe9ff;white-space:pre-wrap}
+.term .w{color:var(--amb)} .term .e{color:var(--red)} .term .s{color:var(--grn)} .term .t{color:var(--dim)}
+.chip{display:inline-block;font:700 11px var(--mono);padding:3px 8px;border:1px solid var(--line);border-radius:4px;color:var(--dim);margin:6px 6px 0 0}
+.chip.on{color:var(--grn);border-color:var(--grn)}
+.hide{display:none!important}
+.hcard{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.hcard .nm{font-weight:700}
+.hcard .det{color:var(--dim);font-size:12px;margin-top:4px}
+.sumrow{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0}
+.sumrow div{border:1px solid var(--line);border-radius:6px;text-align:center;padding:8px 2px;font:700 18px var(--mono)}
+.sumrow small{display:block;font:600 9px var(--mono);letter-spacing:.1em;color:var(--dim)}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:10px}
+.seg-b{border:1px solid var(--line);background:transparent;border-radius:6px;padding:8px 0;font:700 11px var(--mono);color:var(--dim);cursor:pointer}
+.seg-b.act{color:var(--cy);border-color:var(--cy);background:rgba(0,240,255,.08)}
+.ckgrid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:10px}
+.ckgrid div{border:1px solid var(--line);border-radius:6px;padding:6px 8px;min-width:0}
+.ckgrid small{display:block;font:700 9px var(--mono);letter-spacing:.1em;color:var(--dim)}
+.ckgrid b{font:700 14px var(--mono);overflow-wrap:anywhere}
+.disc{font-size:12px;color:var(--amb);border:1px solid rgba(255,184,0,.35);border-radius:6px;padding:8px 10px;margin:10px 0;background:rgba(255,184,0,.06)}
+</style>
 </head>
 <body>
-<div id="motorboy">
 
-  <header class="mb-head">
-    <div>
-      <span class="mb-brand-tag">MOTORBOY</span>
-      <div class="mb-sub" style="margin-top:8px">ECU Garage · V4.1</div>
+<header class="top">
+  <div class="brand">MOTORBOY <b>DOCTOR S.1</b><span class="sub"> · K-LINE</span></div>
+  <button id="pill" class="pill off" type="button" aria-live="polite"><span class="dot"></span><span id="pill-txt">OFFLINE</span></button>
+</header>
+
+<main class="wrap">
+
+  <!-- ============ VIEW 1: TELEMETRY ============ -->
+  <section id="v-tele">
+    <div class="card hero">
+      <svg class="gauge" viewBox="0 0 300 170" role="img" aria-label="Tachometer">
+        <defs>
+          <linearGradient id="gg" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#00f0ff"/>
+            <stop offset="0.6" stop-color="#ffb800"/>
+            <stop offset="0.85" stop-color="#ff2a4b"/>
+          </linearGradient>
+        </defs>
+        <path d="M 20 150 A 130 130 0 0 1 280 150" fill="none" stroke="#1a2232" stroke-width="16" stroke-linecap="round"/>
+        <path id="garc" d="M 20 150 A 130 130 0 0 1 280 150" fill="none" stroke="url(#gg)" stroke-width="16" stroke-linecap="round"
+              stroke-dasharray="408.4" stroke-dashoffset="408.4" style="transition:stroke-dashoffset .2s linear;filter:drop-shadow(0 0 6px rgba(0,240,255,.35))"/>
+        <g font-family="Consolas,'Courier New',monospace" font-size="11" fill="#6b7a90" text-anchor="middle">
+          <text x="20" y="168">0</text><text x="150" y="30">7K</text><text x="280" y="168">14K</text>
+        </g>
+      </svg>
+      <div class="rpm"><span id="rpm">----</span><small>RPM</small></div>
+      <div class="strip">
+        <div><div class="lbl">SPEED (km/h)</div><div class="val na" id="spd">N/A</div></div>
+        <div><div class="lbl">GEAR</div><div class="val na" id="gear">N/A</div></div>
+        <div><div class="lbl">IGNITION ADVANCE (°)</div><div class="val" id="ign">--</div></div>
+      </div>
+      <div class="nosig" id="nosig">NO ECU SIGNAL · แตะสถานะด้านบนเพื่อเชื่อมต่อ</div>
     </div>
-    <div class="mb-small mb-mono" id="ecu-id">—</div>
-  </header>
 
-  <section id="lock" class="mb-card mb-lock" hidden>
-    <h2 class="mb-h1">เปิดผ่านแอป MotorBoy เท่านั้น</h2>
-    <p>หน้านี้ถูกล็อกสำหรับแอปช่างโดยเฉพาะ</p>
+    <div class="grid2">
+      <div class="card"><div class="lbl">TPS (%)</div><div class="val" id="tps">--<small>%</small></div><div class="bar"><i id="tps-b"></i></div></div>
+      <div class="card"><div class="lbl">ECT (°C)</div><div class="val" id="ect">--<small>°C</small></div><div class="bar"><i id="ect-b"></i></div></div>
+      <div class="card"><div class="lbl">IAT (°C) · MAP (kPa)</div><div class="val na" id="iat">N/A</div><div class="lbl" style="margin-top:6px">MAP: <span class="na">N/A</span></div></div>
+      <div class="card"><div class="lbl">BATTERY VOLTAGE (V)</div><div class="val" id="bat">--<small>V</small></div></div>
+      <div class="card"><div class="lbl">INJECTOR PULSE (ms)</div><div class="val" id="inj">--<small>ms</small></div></div>
+      <div class="card"><div class="lbl">O2 SENSOR (V)</div><div class="val" id="o2">--<small>V</small></div></div>
+    </div>
   </section>
 
-  <main id="app">
-    <section class="mb-card">
-      <div class="mb-hero"><h1 class="mb-display mb-mono" id="rpm">—</h1><span class="mb-unit">rpm</span></div>
-      <div class="mb-pulse" id="pulse" data-health="silent">
-        <canvas id="pulse-canvas" aria-label="K-Line heartbeat"></canvas>
-        <div class="mb-pulse-meta"><span>K-Line</span><b id="pulse-text">กล่องเงียบ</b></div>
+  <!-- ============ VIEW 2: DTC ============ -->
+  <section id="v-dtc" class="hide">
+    <div class="hdr">
+      <div><div class="lbl">ACTIVE FAULTS</div><div class="count" id="dtc-count">--</div></div>
+      <span class="chip" id="dtc-time">ยังไม่ได้อ่าน</span>
+    </div>
+    <div id="dtc-list"></div>
+    <button class="btn btn-out" id="btn-read" type="button">REFRESH / READ CODES</button>
+    <button class="btn btn-red" id="btn-clear" type="button" disabled>CLEAR DTC CODES</button>
+    <p class="desc" style="margin-top:12px">คำอธิบายรหัสยังว่างจนกว่าจะมีตารางที่ยืนยันแล้วจาก spec ของรุ่น ECU</p>
+  </section>
+
+  <!-- ============ VIEW 4: HEALTH ============ -->
+  <section id="v-health" class="hide">
+    <div class="disc">เกณฑ์ตรวจเป็นค่าร่าง ยังไม่ได้ยืนยันกับ ECU จริง เฟิร์มแวร์ไม่ได้ทำ diagnostic เอง หน้านี้ประเมินจากข้อมูล live ที่เห็นบนเบราว์เซอร์ ทำขณะเครื่องติดเพื่อให้ TPS และ O2 มีข้อมูลพอ</div>
+    <button class="btn btn-cy" id="btn-scan" type="button">RUN HEALTH SCAN (10 s)</button>
+    <div class="stripe hide" id="scan-wrap"><i id="scan-bar"></i></div>
+    <div class="desc" id="scan-txt">พร้อมตรวจ</div>
+    <div class="sumrow" id="health-sum"></div>
+    <div id="health-list"></div>
+  </section>
+
+  <!-- ============ VIEW 3: FLASHER ============ -->
+  <section id="v-flash" class="hide">
+    <div class="card safe" id="safe-card">
+      <div><div class="lbl">BATTERY SAFETY</div><div class="big" id="safe-txt">--</div></div>
+      <div class="val" style="font-size:20px" id="safe-v">--<small>V</small></div>
+    </div>
+
+    <div class="card">
+      <div class="lbl">ECU MODEL ID</div>
+      <div class="val mono" style="font-size:18px" id="ecu-id">—</div>
+      <div class="desc" id="ecu-model">รุ่น: UNKNOWN · ยังไม่มีตารางแมปรุ่น</div>
+    </div>
+
+    <div class="card" id="file-card">
+      <div class="lbl">FIRMWARE FILE (.BIN)</div>
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept=".bin,application/octet-stream">
+        <div id="file-name">แตะเพื่อเลือกไฟล์ .bin หรือวางไฟล์ที่นี่</div>
+        <div class="desc mono" id="file-size">ขนาดที่รองรับ: 32 / 48 / 64 / 96 / 128 / 192 / 256 / 384 KB</div>
+      </label>
+      <div id="file-badges"></div>
+    </div>
+
+    <div class="card hide" id="ota-card">
+      <div class="lbl">OTA · อัปเดตผ่านแอป</div>
+      <div class="desc" id="ota-note">ยังไม่ได้ตรวจ</div>
+      <div class="desc mono" id="ota-prog"></div>
+      <button class="btn btn-out" id="btn-ota-check" type="button">ตรวจไฟล์อัปเดต</button>
+      <button class="btn btn-cy" id="btn-ota-push" type="button" disabled>ส่งอัปเดตเข้า ECU</button>
+    </div>
+
+    <div class="card" id="ck-card">
+      <div class="row"><div class="lbl">CHECKSUM</div><span class="badge cy" id="ck-badge">ยังไม่ตรวจ</span></div>
+      <div class="seg" role="group" aria-label="Checksum algorithm">
+        <button class="seg-b act" data-algo="auto" type="button">AUTO</button>
+        <button class="seg-b" data-algo="16" type="button">SUM16</button>
+        <button class="seg-b" data-algo="32" type="button">SUM32</button>
       </div>
-    </section>
-
-    <section class="mb-card">
-      <div class="mb-grid">
-        <div class="mb-tile is-stale" id="t-tps"><div class="k">TPS</div><div><span class="v">—</span><span class="u">%</span></div></div>
-        <div class="mb-tile is-stale" id="t-bat"><div class="k">BAT</div><div><span class="v">—</span><span class="u">V</span></div></div>
-        <div class="mb-tile is-stale" id="t-ect"><div class="k">ECT</div><div><span class="v">—</span><span class="u">°C</span></div></div>
-        <div class="mb-tile is-stale" id="t-o2"><div class="k">O2</div><div><span class="v">—</span><span class="u">V</span></div></div>
-        <div class="mb-tile is-stale" id="t-ign"><div class="k">IGN</div><div><span class="v">—</span><span class="u">°</span></div></div>
-        <div class="mb-tile is-stale" id="t-inj"><div class="k">INJ</div><div><span class="v">—</span><span class="u">ms</span></div></div>
+      <div class="ckgrid">
+        <div><small>OFFSET (ตำแหน่งค่า checksum)</small><b id="ck-off">--</b></div>
+        <div><small>STORED (ค่าในไฟล์)</small><b id="ck-stored">--</b></div>
+        <div><small>SUM16</small><b id="ck-v16">--</b></div>
+        <div><small>SUM32</small><b id="ck-v32">--</b></div>
       </div>
-    </section>
+      <div class="desc" id="ck-note">เลือกไฟล์ .bin ก่อน</div>
+      <button class="btn btn-out" id="btn-ck" type="button" disabled>CHECK (AUTO)</button>
+      <button class="btn btn-out-red" id="btn-fix" type="button" disabled>FIX CHECKSUM</button>
+    </div>
 
-    <section class="mb-card">
-      <h2 class="mb-h1">งานแฟลช</h2>
-      <div class="mb-steps">
-        <div class="mb-step" id="s1"><div class="n">1</div><div>
-          <h3>เชื่อมต่อ ECU</h3>
-          <div class="mb-row"><button class="mb-btn mb-btn--primary" id="btn-connect" data-never-block>เชื่อมต่อกล่อง</button></div>
-        </div></div>
+    <div class="card">
+      <div class="row"><div class="lbl">PROGRESS</div><div class="mono" id="pct">0%</div></div>
+      <div class="stripe"><i id="pbar"></i></div>
+      <div class="desc" id="stage">พร้อม</div>
+      <button class="btn btn-cy" id="btn-write" type="button" disabled>WRITE ECU FLASH</button>
+      <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
+      <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
+      <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
+      <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
+    </div>
 
-        <div class="mb-step" id="s2"><div class="n">2</div><div>
-          <h3>ดูดไฟล์ Flash (สำรอง)</h3>
-          <div class="mb-row">
-            <button class="mb-btn" id="btn-dump" data-never-block>ดูดไฟล์ .BIN</button>
-            <button class="mb-btn mb-btn--ghost" id="btn-save-dump" data-never-block disabled>บันทึกไฟล์</button>
-          </div>
-        </div></div>
+    <div class="term" id="term" aria-label="Terminal log"></div>
+  </section>
 
-        <div class="mb-step" id="s3"><div class="n">3</div><div>
-          <h3>เลือกไฟล์ที่จะแฟลช</h3>
-          <div class="mb-row"><button class="mb-btn" id="btn-pick" data-never-block>เลือกไฟล์ .BIN</button></div>
-          <input type="file" id="file-input" accept=".bin,.BIN,application/octet-stream" hidden>
-          <div class="mb-note" id="file-note">ยังไม่ได้เลือกไฟล์ (รองรับ 32–384 KB)</div>
-        </div></div>
+</main>
 
-        <div class="mb-step" id="s4"><div class="n">4</div><div>
-          <h3>ตรวจเช็ก / ซ่อม Checksum</h3>
-          <div class="mb-row"><button class="mb-btn mb-btn--cyan" id="btn-checksum" data-never-block disabled>ตรวจเช็ก/ซ่อม Checksum</button></div>
-          <div class="mb-note" id="sum-note"></div>
-        </div></div>
+<nav class="tabs" aria-label="Views">
+  <button class="tab act" data-v="tele" type="button">
+    <svg viewBox="0 0 24 24"><path d="M3 14a9 9 0 0 1 18 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.5"/></svg>TELEMETRY</button>
+  <button class="tab" data-v="dtc" type="button">
+    <svg viewBox="0 0 24 24"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/></svg>DTC CODES</button>
+  <button class="tab" data-v="flash" type="button">
+    <svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>FLASHER</button>
+  <button class="tab" data-v="health" type="button">
+    <svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>HEALTH</button>
+</nav>
 
-        <div class="mb-step" id="s5"><div class="n">5</div><div>
-          <h3>แฟลชลงกล่อง</h3>
-          <div class="mb-row"><button class="mb-btn mb-btn--primary mb-hold" id="btn-flash" data-never-block disabled>กดค้างเพื่อแฟลชลงกล่อง</button></div>
-          <div class="mb-note" id="flash-note"></div>
-        </div></div>
-      </div>
+<script>
+/* =====================================================================
+ * ECU_ADAPTER — the ONLY module that talks to the firmware.
+ * Transport: REST polling (the firmware has no WebSocket endpoint).
+ * Every request carries X-MotorBoy-App; token comes from
+ * sessionStorage, or the Android bridge window.MotorBoyNative.token().
+ *
+ * To remap JSON keys: edit keyMap below (firmware key -> UI key).
+ * To use another backend: implement an object with the same method
+ * names and return the same shapes; the UI does not change.
+ * ===================================================================== */
+const ECU_ADAPTER = (() => {
+  const TOKEN_KEY = 'mb.token';
+  let token = '';
+  // sessionStorage can throw on file:// or in privacy modes; fall back to memory only.
+  const store = {
+    get() { try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } },
+    set(v) { try { sessionStorage.setItem(TOKEN_KEY, v); } catch (e) {} },
+  };
 
-      <div class="mb-job" id="job">
-        <div class="mb-progress" id="mb-barwrap"><i id="mb-bar"></i><span class="ticks"><s></s><s></s><s></s></span></div>
-        <div class="meta"><span id="job-msg">—</span><b class="mb-mono" id="job-pct">0%</b></div>
-        <div class="marks" id="mb-marks"><span></span><span></span><span></span><span></span></div>
-        <div class="mb-row"><button class="mb-btn mb-btn--ghost" id="btn-abort" data-never-block>ยกเลิก</button></div>
-      </div>
+  // No token in the URL (it would leak into history and bookmarks). The Android app supplies it
+  // through the bridge; the session copy is only for an app shell that stores it.
+  function initToken() {
+    const native = window.MotorBoyNative && typeof MotorBoyNative.token === 'function' ? MotorBoyNative.token() : '';
+    token = native || store.get();
+    return token;
+  }
 
-      <details class="mb-fold" style="margin-top:16px">
-        <summary>โหมดกู้ชีพกล่อง &amp; ไฟล์สำรอง</summary>
-        <div class="mb-note" id="rec-note">Recovery เขียน /backup_orig.bin กลับด้วยบล็อก 64 ไบต์ (Safe-Speed)</div>
-        <div class="mb-row">
-          <button class="mb-btn mb-hold" id="btn-recovery" data-never-block disabled>กดค้างเพื่อกู้ชีพกล่อง</button>
-          <button class="mb-btn mb-btn--ghost" id="btn-save-backup" data-never-block disabled>บันทึกไฟล์เดิม</button>
-          <button class="mb-btn mb-btn--ghost" id="btn-save-upload" data-never-block disabled>บันทึกไฟล์ที่ซ่อมแล้ว</button>
-        </div>
-      </details>
-    </section>
+  async function req(method, path, body) {
+    const r = await fetch(path, { method, headers: { 'X-MotorBoy-App': token }, body });
+    if (!r.ok) {
+      let msg = 'HTTP ' + r.status;
+      try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (e) {}
+      const err = new Error(msg); err.status = r.status; throw err;
+    }
+    return r.json();
+  }
 
-    <section class="mb-card">
-      <h2 class="mb-h1">รหัสข้อผิดพลาด</h2>
-      <div class="mb-row">
-        <button class="mb-btn" id="btn-dtc" data-never-block>อ่าน DTC</button>
-        <button class="mb-btn mb-btn--ghost" id="btn-dtc-clear" data-never-block>ลบ DTC</button>
-      </div>
-      <ul class="mb-dtc" id="dtc-list"></ul>
-    </section>
+  return {
+    name: 'rest',
+    init: initToken,
+    hasToken: () => !!token,
+    headers: () => ({ 'X-MotorBoy-App': token }),
+    // GET /api/status -> { link:{ecu,id,live,ok,err,rtt}, job:{kind,state,stage,pct,msg}, files:{...} }
+    status: () => req('GET', '/api/status'),
+    // GET /api/live?since=seq -> { ecu, seq, rpm, tps, bat, ect, o2, ign, inj, ... }
+    live: (since) => req('GET', '/api/live?since=' + (since | 0)),
+    // POST /api/connect (init K-Line), POST /api/livemode?on=1|0
+    connect: () => req('POST', '/api/connect'),
+    liveMode: (on) => req('POST', '/api/livemode?on=' + (on ? 1 : 0)),
+    // GET /api/dtc -> { ok, codes:[{code, active}] }
+    readDtc: () => req('GET', '/api/dtc'),
+    clearDtc: () => req('POST', '/api/dtc/clear'),
+    // POST /api/upload (multipart field "file") -> { ok, size, sizeKB }
+    upload(file) { const fd = new FormData(); fd.append('file', file, 'upload.bin'); return req('POST', '/api/upload', fd); },
+    // POST /api/checksum?mode=analyze|fix&algo=auto|16|32 -> { ok, size, sizeKB, sizeOk, valid, valid16, valid32, algo, fixed, stored }
+    checksum: (mode, algo) => req('POST', '/api/checksum?mode=' + (mode === 'fix' ? 'fix' : 'analyze') + '&algo=' + (algo === '16' || algo === '32' ? algo : 'auto')),
+    startFlash: (recovery) => req('POST', '/api/flash/start' + (recovery ? '?recovery=1' : '')),
+    startDump: () => req('POST', '/api/dump/start'),
+    abort: () => req('POST', '/api/abort'),
+    downloadPath: (which) => '/api/download?f=' + which,
+    // firmware key -> UI key. Edit if livemap.json renames channels.
+    keyMap: { rpm: 'rpm', tps: 'tps', bat: 'bat', ect: 'ect', o2: 'o2', ign: 'ign', inj: 'inj' },
+  };
+})();
 
-    <section class="mb-card" id="ota-card" hidden>
-      <h2 class="mb-h1">อัปเดต OTA</h2>
-      <div class="mb-note" id="ota-note">ดาวน์โหลดไฟล์อัปเดตเมื่อมีเน็ต แล้วยิงลงกล่องแบบออฟไลน์</div>
-      <div class="mb-row">
-        <button class="mb-btn" id="btn-ota-check" data-never-block>ดาวน์โหลดอัปเดต (4G/5G)</button>
-        <button class="mb-btn mb-btn--cyan" id="btn-ota-push" data-never-block disabled>ยิง OTA ลงกล่อง</button>
-      </div>
-    </section>
-  </main>
-</div>
-<script src="adapter.js"></script>
-<script src="app.js"></script>
+/* =====================================================================
+ * DEMO — offline simulator with the same method shapes as ECU_ADAPTER.
+ * Used on file:// or after repeated link failures. Values are fake.
+ * ===================================================================== */
+const DEMO = (() => {
+  const t0 = Date.now();
+  let connected = false, liveOn = false, file = null, checked = null;
+  let job = { kind: 'none', state: 'idle', stage: '', pct: 0, done: 0, total: 0, msg: '' };
+  let timer = null;
+  let dtcCodes = [{ code: 12, active: true }, { code: 37, active: false }];
+  const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
+  const wait = (ms, v) => new Promise(r => setTimeout(() => r(v), ms));
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  function runJob(kind, msg) {
+    job = { kind, state: 'running', stage: 'simulate', pct: 0, done: 0, total: 100, msg };
+    clearInterval(timer);
+    timer = setInterval(() => {
+      job.pct = clamp(job.pct + 4, 0, 100); job.done = job.pct;
+      if (job.pct >= 100) { clearInterval(timer); job.state = 'done'; job.msg = 'SIMULATION: เสร็จ (ไม่มีการเขียน ECU จริง)'; }
+    }, 300);
+  }
+
+  return {
+    name: 'demo',
+    init: () => '',
+    hasToken: () => true,
+    status: () => wait(80, {
+      link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
+      job: { ...job }, files: { upload: file ? file.size : 0 },
+    }),
+    live: () => wait(40, (() => {
+      const t = (Date.now() - t0) / 1000;
+      const rpm = 1100 + 5200 * (0.5 + 0.5 * Math.sin(t / 2.4)) + 140 * Math.sin(t * 7);
+      return {
+        ecu: connected, seq: Math.floor(t * 4),
+        rpm: connected ? Math.round(rpm) : 0,
+        tps: connected ? clamp(Math.round(18 + 16 * (0.5 + 0.5 * Math.sin(t / 1.7))), 0, 100) : 0,
+        bat: connected ? +(13.8 + 0.25 * Math.sin(t / 5)).toFixed(1) : 0,
+        ect: connected ? Math.round(84 + 3 * Math.sin(t / 9)) : 0,
+        o2: connected ? +(0.2 + 0.7 * (0.5 + 0.5 * Math.sin(t * 3))).toFixed(2) : 0,
+        ign: connected ? +(12 + 14 * (0.5 + 0.5 * Math.sin(t / 3))).toFixed(1) : 0,
+        inj: connected ? +(2 + 3 * (0.5 + 0.5 * Math.sin(t / 2))).toFixed(2) : 0,
+      };
+    })()),
+    connect: () => wait(300, (connected = true, { ok: true })),
+    liveMode: (on) => wait(50, (liveOn = !!on && connected, { ok: true })),
+    readDtc: () => wait(200, { ok: true, codes: dtcCodes.map(c => ({ ...c })) }),
+    clearDtc: () => wait(200, (dtcCodes = [], { ok: true })),
+    upload: (f) => wait(200, (file = { name: f.name, size: f.size }, checked = null, { ok: true, size: f.size, sizeKB: Math.round(f.size / 1024) })),
+    checksum: (mode, algo) => wait(200, (() => {
+      const kb = Math.round(file.size / 1024);
+      const sizeOk = KB_OK.includes(kb) && file.size % 1024 === 0;
+      const broken = /bad|broken/i.test(file.name);
+      // a fix is tied to the algorithm it was computed with, like the real file would be
+      if (sizeOk && mode === 'fix' && broken) { file.fixedWith = algo === '32' ? '32' : '16'; }
+      const want = algo === '32' ? '32' : '16';
+      const valid = sizeOk && (!broken || file.fixedWith === want);
+      const algoName = !valid ? 'none' : (want === '32' ? 'SUM32' : 'SUM16');
+      return { ok: true, size: file.size, sizeKB: kb, sizeOk, valid,
+        valid16: valid && want === '16', valid32: valid && want === '32',
+        algo: algoName, fixed: !!file.fixedWith && valid, stored: valid ? 0x1234 : 0x9999 };
+    })()),
+    startFlash: () => wait(120, (runJob('flash', 'SIMULATION: จำลองการเขียน'), { ok: true })),
+    startDump: () => wait(120, (runJob('dump', 'SIMULATION: จำลองการดูด'), { ok: true })),
+    abort: () => wait(50, (clearInterval(timer), job.state = 'aborted', job.msg = 'ยกเลิกแล้ว', { ok: true })),
+    downloadPath: (which) => '/api/download?f=' + which,
+    keyMap: ECU_ADAPTER.keyMap,
+  };
+})();
+
+/* =====================================================================
+ * APP
+ * ===================================================================== */
+const $ = (id) => document.getElementById(id);
+const S = {
+  backend: ECU_ADAPTER, demo: false, view: 'tele', wantDump: false,
+  status: null, live: null, seq: 0, connected: false,
+  netFail: 0, lastJob: '', fileInfo: null, dtcRead: false,
+  fileName: '', fileSize: 0, fileLoaded: false,
+};
+const LOCK_V = 12.2;
+const GAUGE_LEN = 408.4;
+const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
+
+function log(text, cls) {
+  const t = $('term');
+  const ts = new Date().toLocaleTimeString('en-GB');
+  const span = document.createElement('span');
+  span.className = cls || '';
+  span.textContent = '[' + ts + '] ' + text + '\n';
+  t.appendChild(span);
+  t.scrollTop = t.scrollHeight;
+}
+
+function normalizeLive(raw) {
+  const out = {};
+  for (const [fw, ui] of Object.entries(S.backend.keyMap)) {
+    out[ui] = typeof raw[fw] === 'number' ? raw[fw] : null;
+  }
+  out.ecu = !!raw.ecu;
+  return out;
+}
+
+function setPill(state, text) {
+  const p = $('pill');
+  p.className = 'pill ' + state;
+  $('pill-txt').textContent = text;
+}
+
+/* ---------- telemetry ---------- */
+function renderLive() {
+  const L = S.live;
+  const on = S.connected && L && L.ecu;
+  $('nosig').classList.toggle('show', !on);
+  const fmt = (v, d) => (on && v != null) ? v.toFixed(d) : '--';
+  const rpm = on && L.rpm != null ? Math.round(L.rpm) : null;
+  $('rpm').textContent = rpm == null ? '----' : rpm.toLocaleString('en-US');
+  $('garc').style.strokeDashoffset = String(GAUGE_LEN * (1 - clamp01((rpm || 0) / 14000)));
+  $('ign').textContent = fmt(L && L.ign, 1);
+  $('tps').innerHTML = (on && L.tps != null ? Math.round(L.tps) : '--') + '<small>%</small>';
+  $('tps-b').style.width = (on && L.tps != null ? clamp01(L.tps / 100) * 100 : 0) + '%';
+  $('ect').innerHTML = (on && L.ect != null ? Math.round(L.ect) : '--') + '<small>°C</small>';
+  $('ect-b').style.width = (on && L.ect != null ? clamp01((L.ect - 40) / 90) * 100 : 0) + '%';
+  $('bat').innerHTML = fmt(L && L.bat, 1) + '<small>V</small>';
+  $('inj').innerHTML = fmt(L && L.inj, 2) + '<small>ms</small>';
+  $('o2').innerHTML = fmt(L && L.o2, 2) + '<small>V O2</small>';
+  updateSafety();
+}
+function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+/* ---------- DTC ---------- */
+function renderDtc(r) {
+  const list = $('dtc-list');
+  list.innerHTML = '';
+  const codes = (r && r.codes) || [];
+  const active = codes.filter(c => c.active).length;
+  $('dtc-count').textContent = String(active);
+  $('dtc-count').classList.toggle('hot', active > 0);
+  if (!codes.length) {
+    list.appendChild(card('ok', 'dtc clean', 'CLEAN', 'grn', 'NO FAULTS', 'ไม่พบรหัสปัญหาในกล่อง ECU'));
+  }
+  for (const c of codes) {
+    const cur = c.active;
+    list.appendChild(card(cur ? 'crit' : 'warn', 'dtc ' + (cur ? 'current' : 'stored'),
+      cur ? 'CURRENT' : 'STORED', cur ? 'red' : 'amb',
+      'MIL ' + String(c.code).padStart(2, '0'), 'คำอธิบายยังไม่มีในตาราง'));
+  }
+  $('dtc-time').textContent = 'อ่านเมื่อ ' + new Date().toLocaleTimeString('en-GB');
+  S.dtcRead = true;
+  $('btn-clear').disabled = !(S.connected && S.dtcRead);
+}
+function card(cls, extra, badgeText, badgeCls, title, desc) {
+  const d = document.createElement('div');
+  d.className = 'card ' + cls + ' ' + (extra || '');
+  d.innerHTML = '<div class="row"><div class="mono" style="font-weight:800;font-size:16px"></div><span class="badge"></span></div><div class="desc"></div>';
+  d.querySelector('.mono').textContent = title;
+  const b = d.querySelector('.badge'); b.textContent = badgeText; b.classList.add(badgeCls);
+  d.querySelector('.desc').textContent = desc;
+  return d;
+}
+
+/* ---------- flasher ---------- */
+function batteryV() {
+  return S.connected && S.live && S.live.ecu && S.live.bat != null ? S.live.bat : null;
+}
+function batterySafe() { const v = batteryV(); return v != null && v >= LOCK_V; }
+function jobRunning() { return S.status && S.status.job && S.status.job.state === 'running'; }
+
+function updateSafety() {
+  const v = batteryV();
+  const safe = batterySafe();
+  $('safe-card').classList.toggle('lock', !safe);
+  $('safe-txt').className = 'big ' + (safe ? 'g' : 'r');
+  $('safe-txt').textContent = v == null ? 'NO LIVE DATA' : (safe ? 'SAFE' : 'LOW BATT LOCK');
+  $('safe-v').innerHTML = (v == null ? '--' : v.toFixed(1)) + '<small>V</small>';
+  const fi = S.fileInfo;
+  const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !jobRunning());
+  $('btn-write').disabled = !ready;
+  $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
+  $('btn-read').disabled = !S.connected;
+  $('btn-recovery').disabled = !(S.connected && !jobRunning());
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
+  $('btn-clear').disabled = !(S.connected && S.dtcRead);
+  const fi2 = S.fileInfo;
+  $('btn-ck').disabled = !S.fileLoaded || jobRunning();
+  $('btn-ck').textContent = 'CHECK (' + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ')';
+  $('btn-fix').disabled = !(S.fileLoaded && fi2 && fi2.sizeOk && !fi2.valid) || jobRunning();
+}
+
+function renderFile(name, size, info) {
+  $('file-name').textContent = name;
+  $('file-size').textContent = size.toLocaleString('en-US') + ' bytes';
+  const b = $('file-badges');
+  b.innerHTML = '';
+  const add = (text, cls) => { const s = document.createElement('span'); s.className = 'chip ' + (cls || ''); s.textContent = text; b.appendChild(s); };
+  if (info) {
+    add(info.sizeKB + ' KB · ' + (info.sizeOk ? 'SIZE SUPPORTED' : 'SIZE NOT SUPPORTED'), info.sizeOk ? 'on' : '');
+    add(info.valid ? 'CHECKSUM OK' + (info.algo ? ' · ' + info.algo : '') : 'CHECKSUM FAIL', info.valid ? 'on' : '');
+  }
+}
+
+function renderJob(job) {
+  if (!job) return;
+  const pct = job.pct | 0;
+  $('pct').textContent = pct + '%';
+  $('pbar').style.width = pct + '%';
+  $('stage').textContent = job.msg || job.stage || (job.state === 'idle' ? 'พร้อม' : job.state);
+  $('btn-abort').classList.toggle('hide', job.state !== 'running');
+  const key = job.kind + ':' + job.state + ':' + job.msg;
+  if (key !== S.lastJob && job.state !== 'idle') {
+    S.lastJob = key;
+    const cls = job.state === 'failed' ? 'e' : (job.state === 'done' ? 's' : (job.state === 'aborted' ? 'w' : ''));
+    log(job.kind.toUpperCase() + ' ' + job.state + ' · ' + (job.msg || ''), cls);
+    if (S.wantDump && job.kind === 'dump' && job.state !== 'running') {
+      S.wantDump = false;
+      if (job.state === 'done') downloadFile('dump').catch(() => {});
+    }
+  }
+}
+
+/* ---------- health (sensor check from live data) ----------
+ * Pure function: samples = [{rpm,tps,bat,ect,o2,ign,inj}] (null = missing), link = counters at start/end.
+ * Thresholds are DRAFT values (see docs/ECU_SPEC_TODO.md) and are not confirmed on a real ECU. */
+function evaluateHealth(samples, link) {
+  const col = (k) => samples.map(s => s[k]).filter(v => typeof v === 'number' && isFinite(v));
+  const range = (a) => a.length ? Math.max(...a) - Math.min(...a) : 0;
+  const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+  const rpm = col('rpm'), rpmMax = rpm.length ? Math.max(...rpm) : 0, rpmRange = range(rpm);
+  const running = rpmMax >= 500;
+  const out = [];
+  const add = (id, name, st, detail) => out.push({ id, name, st, detail });
+
+  // K-Line link quality: error rate over the scan window
+  const dOk = link.ok1 - link.ok0, dErr = link.err1 - link.err0, tot = dOk + dErr;
+  if (tot < 5) add('link', 'การเชื่อมต่อ K-Line', 'wait', 'ตอบกลับน้อยเกินไป (' + tot + ') ประเมินไม่ได้');
+  else {
+    const rate = dErr / tot;
+    add('link', 'การเชื่อมต่อ K-Line', rate > 0.3 ? 'bad' : rate > 0.1 ? 'warn' : 'ok',
+      'ผิดพลาด ' + Math.round(rate * 100) + '% (' + dErr + '/' + tot + ')');
+  }
+
+  if (!rpm.length) add('rpm', 'สัญญาณ RPM', 'bad', 'ไม่มีค่า RPM จาก ECU');
+  else add('rpm', 'สัญญาณ RPM', 'ok', 'สูงสุด ' + rpmMax.toLocaleString('en-US') + ' rpm');
+
+  // Battery: thresholds from the draft spec (engine off vs running)
+  const bat = col('bat');
+  if (!bat.length) add('bat', 'แบตเตอรี่', 'bad', 'ไม่มีค่าแรงดัน');
+  else {
+    const v = mean(bat).toFixed(1);
+    if (!running) {
+      const st = mean(bat) < 11.0 ? 'bad' : mean(bat) < 11.8 ? 'warn' : 'ok';
+      add('bat', 'แบตเตอรี่ (เครื่องดับ)', st, v + ' V · ' + (st === 'ok' ? 'ปกติ' : st === 'warn' ? 'เริ่มเสื่อม' : 'อ่อนมาก'));
+    } else {
+      const st = mean(bat) < 13.0 ? 'warn' : mean(bat) > 15.0 ? 'bad' : 'ok';
+      add('bat', 'ระบบชาร์จ (เครื่องติด)', st, v + ' V · ' + (st === 'ok' ? 'ปกติ' : st === 'warn' ? 'ชาร์จต่ำ' : 'ชาร์จเกิน'));
+    }
+  }
+
+  // TPS: the firmware reports % only, so the draft volt limits cannot be applied
+  const tps = col('tps');
+  if (!tps.length) add('tps', 'ลิ้นเร่ง (TPS)', 'bad', 'ไม่มีค่า TPS');
+  else if (tps.some(v => v < 0 || v > 100)) add('tps', 'ลิ้นเร่ง (TPS)', 'bad', 'ค่าเกินช่วง 0–100 %');
+  else if (rpmRange < 800) add('tps', 'ลิ้นเร่ง (TPS)', 'wait', 'RPM เปลี่ยนแค่ ' + rpmRange + ' (ต้อง ≥ 800) จึงตรวจการค้างไม่ได้');
+  else if (range(tps) < 1) add('tps', 'ลิ้นเร่ง (TPS)', 'warn', 'นิ่งที่ ' + tps[0] + '% ขณะ RPM เปลี่ยน (อาจค้าง)');
+  else add('tps', 'ลิ้นเร่ง (TPS)', 'ok', 'ช่วง ' + Math.min(...tps) + '–' + Math.max(...tps) + ' %');
+
+  // ECT: only the extremes are flagged (a warm engine is normally steady)
+  const ect = col('ect');
+  if (!ect.length) add('ect', 'อุณหภูมิ (ECT)', 'bad', 'ไม่มีค่า ECT');
+  else {
+    const m = mean(ect);
+    if (m <= -39 || m >= 125) add('ect', 'อุณหภูมิ (ECT)', 'bad', m.toFixed(0) + ' °C · ค่าสุดขอบ อาจวงจรขาดหรือลงกราวด์');
+    else add('ect', 'อุณหภูมิ (ECT)', 'ok', m.toFixed(0) + ' °C');
+  }
+
+  // O2: must swing when warm and running
+  const o2 = col('o2');
+  if (!o2.length) add('o2', 'O2 sensor', 'bad', 'ไม่มีค่า O2');
+  else if (o2.some(v => v < 0 || v > 1.2)) add('o2', 'O2 sensor', 'bad', 'ค่าเกินช่วง 0–1.2 V');
+  else if (running && rpmMax >= 1200 && range(o2) < 0.05) add('o2', 'O2 sensor', 'warn', 'ไม่สวิงขณะเครื่องติด (อาจเสีย หรือยังไม่อุ่น)');
+  else add('o2', 'O2 sensor', 'ok', 'ช่วง ' + Math.min(...o2).toFixed(2) + '–' + Math.max(...o2).toFixed(2) + ' V');
+
+  // Ignition and injector: presence only
+  const ign = col('ign'), inj = col('inj');
+  add('ign', 'มุมจุดระเบิด (IGN)', ign.length ? 'ok' : 'warn', ign.length ? 'เฉลี่ย ' + mean(ign).toFixed(1) + '°' : 'ไม่มีค่า');
+  add('inj', 'หัวฉีด (INJ)', inj.length ? 'ok' : 'warn', inj.length ? 'เฉลี่ย ' + mean(inj).toFixed(2) + ' ms' : 'ไม่มีค่า');
+
+  // Not sent by the firmware
+  add('iat', 'อุณหภูมิอากาศ (IAT)', 'wait', 'เฟิร์มแวร์ยังไม่ส่งค่า');
+  add('map', 'ความดันท่อร่วม (MAP)', 'wait', 'เฟิร์มแวร์ยังไม่ส่งค่า');
+  return out;
+}
+
+const HST = { ok: ['grn', 'OK'], warn: ['amb', 'DEGRADED'], bad: ['red', 'FAULT'], wait: ['cy', 'NO DATA'] };
+let scanTimer = null, scanSamples = [], scanLink0 = null, scanStart = 0;
+
+function renderHealth(results) {
+  const cnt = { ok: 0, warn: 0, bad: 0, wait: 0 };
+  results.forEach(r => cnt[r.st]++);
+  $('health-sum').innerHTML = [
+    ['ok', 'OK', 'grn'], ['warn', 'DEGRADED', 'amb'], ['bad', 'FAULT', 'red'], ['wait', 'NO DATA', 'cy'],
+  ].map(([k, lbl, c]) => '<div style="color:var(--' + c + ')">' + cnt[k] + '<small>' + lbl + '</small></div>').join('');
+  const list = $('health-list');
+  list.innerHTML = '';
+  for (const r of results) {
+    const [c, lbl] = HST[r.st];
+    const cls = r.st === 'ok' ? 'ok' : r.st === 'warn' ? 'warn' : r.st === 'bad' ? 'crit' : '';
+    const d = document.createElement('div');
+    d.className = 'card hcard ' + cls;
+    d.innerHTML = '<div><div class="nm"></div><div class="det"></div></div><span class="badge"></span>';
+    d.querySelector('.nm').textContent = r.name;
+    d.querySelector('.det').textContent = r.detail;
+    const b = d.querySelector('.badge'); b.textContent = lbl; b.classList.add(c);
+    list.appendChild(d);
+  }
+}
+
+function startHealthScan() {
+  if (scanTimer) return;
+  if (!S.connected || !S.live) {
+    $('scan-txt').textContent = 'ต้องเชื่อมต่อ ECU ก่อน (แตะสถานะด้านบน)';
+    log('HEALTH: ยังไม่ได้เชื่อมต่อ ECU', 'w');
+    return;
+  }
+  scanSamples = [];
+  scanLink0 = S.status && S.status.link ? { ok0: S.status.link.ok | 0, err0: S.status.link.err | 0 } : { ok0: 0, err0: 0 };
+  scanStart = Date.now();
+  $('scan-wrap').classList.remove('hide');
+  $('btn-scan').disabled = true;
+  log('HEALTH: เริ่มเก็บข้อมูล 10 วินาที', 'w');
+  scanTimer = setInterval(() => {
+    const el = Date.now() - scanStart;
+    $('scan-bar').style.width = Math.min(100, el / 100) + '%';
+    $('scan-txt').textContent = 'กำลังเก็บข้อมูล… ' + scanSamples.length + ' ตัวอย่าง';
+    if (el >= 10000) finishHealthScan();
+  }, 300);
+}
+
+async function finishHealthScan() {
+  clearInterval(scanTimer); scanTimer = null;
+  await pollStatus();
+  const l = S.status && S.status.link ? S.status.link : {};
+  const link = { ...scanLink0, ok1: l.ok | 0, err1: l.err | 0 };
+  const res = evaluateHealth(scanSamples, link);
+  renderHealth(res);
+  const bad = res.filter(r => r.st === 'bad').length, warn = res.filter(r => r.st === 'warn').length;
+  $('scan-txt').textContent = 'เสร็จ · ' + scanSamples.length + ' ตัวอย่าง · FAULT ' + bad + ' · DEGRADED ' + warn;
+  $('scan-bar').style.width = '100%';
+  $('btn-scan').disabled = false;
+  log('HEALTH เสร็จ: FAULT ' + bad + ', DEGRADED ' + warn, bad ? 'e' : warn ? 'w' : 's');
+}
+
+/* ---------- checksum (firmware analyze/fix on the UPLOADED copy, never the ECU) ----------
+ * Complement scheme: the big-endian word sum of the whole image must be 0 mod 2^16 (SUM16)
+ * or 2^32 (SUM32). The check word sits at the end of the file: offset = size - word bytes.
+ * Fix recomputes that word in the uploaded file only. */
+let ckAlgo = 'auto';
+function ckWidth(info) { return (info.algo === 'SUM32' || (info.algo === 'none' && ckAlgo === '32')) ? 4 : 2; }
+function hex(v, w) { return v == null ? '--' : '0x' + Number(v).toString(16).toUpperCase().padStart(w, '0'); }
+
+async function runChecksum(mode) {
+  const c = await act(mode === 'fix' ? 'FIX' : 'CHECKSUM', () => S.backend.checksum(mode, ckAlgo));
+  S.fileInfo = { size: c.size, sizeKB: c.sizeKB, sizeOk: !!c.sizeOk, valid: !!c.valid, valid16: !!c.valid16,
+    valid32: !!c.valid32, algo: c.algo || 'none', fixed: !!c.fixed, stored: c.stored };
+  renderFile(S.fileName, S.fileSize, S.fileInfo);
+  renderChecksum(S.fileInfo);
+  const i = S.fileInfo;
+  log((mode === 'fix' ? 'FIX ' : 'CHECKSUM ') + (ckAlgo === 'auto' ? 'AUTO' : 'SUM' + ckAlgo) + ' · ' +
+    (!i.sizeOk ? 'ขนาดไม่รองรับ' : i.valid ? (i.fixed ? 'แก้แล้ว ผ่าน' : 'ผ่าน ' + i.algo) : 'ไม่ผ่าน'),
+    !i.sizeOk ? 'e' : i.valid ? 's' : 'w');
+  updateSafety();
+  return i;
+}
+
+function renderChecksum(info) {
+  const badge = $('ck-badge'), note = $('ck-note');
+  if (!info) {
+    badge.className = 'badge cy'; badge.textContent = 'ยังไม่ตรวจ';
+    $('ck-off').textContent = '--'; $('ck-stored').textContent = '--';
+    $('ck-v16').textContent = '--'; $('ck-v32').textContent = '--';
+    note.textContent = 'เลือกไฟล์ .bin ก่อน';
+    return;
+  }
+  const w = ckWidth(info);
+  let cls = 'red', label = 'FAIL';
+  if (!info.sizeOk) { cls = 'amb'; label = 'SIZE ?'; }
+  else if (info.fixed) { cls = 'cy'; label = 'FIXED'; }
+  else if (info.valid) { cls = 'grn'; label = 'OK · ' + info.algo; }
+  badge.className = 'badge ' + cls; badge.textContent = label;
+  $('ck-off').textContent = info.sizeOk ? hex(info.size - w, 6) : '--';
+  $('ck-stored').textContent = info.sizeOk ? hex(info.stored, w * 2) : '--';
+  $('ck-v16').textContent = info.sizeOk ? (info.valid16 ? 'PASS' : 'FAIL') : '--';
+  $('ck-v32').textContent = info.sizeOk ? (info.valid32 ? 'PASS' : 'FAIL') : '--';
+  note.textContent = !info.sizeOk ? 'ขนาดไฟล์ไม่รองรับ จึงตรวจและแก้ไม่ได้'
+    : info.fixed ? 'แก้ค่า checksum ในไฟล์ที่อัปโหลดแล้ว และตรวจซ้ำผ่าน (ยังไม่ได้เขียนลง ECU)'
+    : info.valid ? 'Checksum ผ่านแล้ว ไม่ต้องแก้'
+    : 'Checksum ไม่ผ่าน กด FIX เพื่อคำนวณค่าที่ offset ท้ายไฟล์ใหม่ (แก้เฉพาะไฟล์ที่อัปโหลด)';
+}
+
+/* ---------- OTA (Android app only; the APK provides window.MotorBoyNative) ----------
+ * The APK calls window.MOTORBOY.PROJECT.GARAGE.nativeEvent('ota', json) for progress. */
+let otaTimer = null;
+function otaInfo() {
+  try { return JSON.parse(window.MotorBoyNative.otaInfo()); } catch (e) { return null; }
+}
+function otaRender(i) {
+  if (!i) return;
+  const parts = [];
+  if (!i.enabled) parts.push('ยังไม่ได้ตั้งค่า URL อัปเดต (MB_OTA_URL)');
+  else if (i.version) parts.push('เวอร์ชันที่โหลดไว้: ' + i.version);
+  if (i.fwReady) parts.push('Firmware พร้อม');
+  if (i.fsReady) parts.push('UI พร้อม');
+  $('ota-note').textContent = parts.join(' · ') || 'ยังไม่มีไฟล์อัปเดต';
+  $('btn-ota-check').disabled = !i.enabled || S.otaRunning;
+  $('btn-ota-push').disabled = !(i.fwReady || i.fsReady) || S.otaRunning || jobRunning();
+}
+function onOtaEvent(e) {
+  if (!e) return;
+  if (e.phase === 'error' || e.phase === 'done') {
+    S.otaRunning = false;
+    $('ota-prog').textContent = (e.phase === 'done' ? 'เสร็จ · ' : 'ผิดพลาด · ') + (e.msg || '');
+    log('OTA ' + e.phase + ' · ' + (e.msg || ''), e.phase === 'done' ? 's' : 'e');
+    vibrate(e.phase === 'done' ? '60' : '200,100,200');
+  } else {
+    S.otaRunning = true;
+    $('ota-prog').textContent = (e.msg || e.phase) + (e.pct != null ? ' · ' + e.pct + '%' : '');
+  }
+  otaRender(otaInfo());
+}
+function initNativeOta() {
+  $('ota-card').classList.remove('hide');
+  otaRender(otaInfo());
+  $('btn-ota-check').addEventListener('click', () => {
+    log('OTA: ตรวจไฟล์อัปเดต', 'w'); window.MotorBoyNative.otaCheck(); otaRender(otaInfo());
+  });
+  $('btn-ota-push').addEventListener('click', () => {
+    if (!confirm('ส่งอัปเดตเข้า ECU ตอนนี้? ห้ามปิดสวิตช์กุญแจระหว่างอัปเดต')) return;
+    S.otaRunning = true; log('OTA: ส่งอัปเดตเข้า ECU', 'w'); window.MotorBoyNative.otaPush(); otaRender(otaInfo());
+  });
+  // refresh the OTA card state every few seconds (files can arrive while the page is open)
+  otaTimer = setInterval(() => otaRender(otaInfo()), 4000);
+}
+window.MOTORBOY = window.MOTORBOY || {};
+window.MOTORBOY.PROJECT = window.MOTORBOY.PROJECT || {};
+window.MOTORBOY.PROJECT.GARAGE = window.MOTORBOY.PROJECT.GARAGE || {};
+window.MOTORBOY.PROJECT.GARAGE.nativeEvent = function (type, payload) {
+  let p = payload;
+  if (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { p = { msg: p }; } }
+  if (type === 'ota') onOtaEvent(p);
+};
+
+/* ---------- actions ---------- */
+async function act(label, fn) {
+  try {
+    const r = await fn();
+    if (r && r.ok === false) throw new Error(r.error || 'failed');
+    return r;
+  } catch (e) {
+    log(label + ' ล้มเหลว: ' + e.message, 'e');
+    throw e;
+  }
+}
+
+async function connectEcu() {
+  try {
+    await act('CONNECT', () => S.backend.connect());
+    await act('LIVE', () => S.backend.liveMode(true));
+    log('เชื่อมต่อ ECU แล้ว', 's');
+  } catch (e) {}
+}
+
+async function downloadFile(which) {
+  const path = S.backend.downloadPath(which);
+  const name = 'motorboy_' + which + '.bin';
+  if (window.MotorBoyNative && typeof MotorBoyNative.download === 'function' && !S.demo) {
+    MotorBoyNative.download(path, name);
+    log('ส่งคำสั่งบันทึก ' + name + ' ไปยังแอป', 's');
+    return;
+  }
+  if (S.demo) { log('DEMO: ไม่มีไฟล์จริงให้ดาวน์โหลด', 'w'); return; }
+  const r = await fetch(path, { headers: S.backend === DEMO ? {} : ECU_ADAPTER.headers() });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const url = URL.createObjectURL(await r.blob());
+  const a = document.createElement('a'); a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  log('ดาวน์โหลด ' + name + ' แล้ว', 's');
+}
+
+/* ---------- loops ---------- */
+async function pollStatus() {
+  try {
+    const s = await S.backend.status();
+    S.netFail = 0;
+    S.status = s;
+    S.connected = !!(s.link && s.link.ecu);
+    $('ecu-id').textContent = (s.link && s.link.id) ? s.link.id.match(/.{1,2}/g).join(' ') : '—';
+    if (!S.demo) {
+      setPill(S.connected ? 'on' : 'wait', S.connected ? 'ECU ONLINE' : 'ECU OFFLINE · แตะเพื่อเชื่อม');
+    }
+    renderJob(s.job);
+    updateSafety();
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) {
+      setPill('off', 'TOKEN ไม่ถูกต้อง');
+      return;
+    }
+    // A static preview (e.g. `python3 -m http.server`) has no /api/status. Show that plainly;
+    // demo data is only used when asked for explicitly (?demo=1) or from file://.
+    if (e.status === 404) { setPill('off', 'ไม่พบ API ของเฟิร์มแวร์ (404)'); return; }
+    // fetch() network failures are TypeErrors; check by name so it works across realms too
+    if ((e instanceof TypeError || (e && e.name === 'TypeError')) && !S.demo) {
+      S.netFail++;
+      setPill('wait', 'NO LINK (' + S.netFail + ')');
+      if (S.netFail >= 3) setPill('off', 'ไม่ตอบสนอง · ตรวจการเชื่อมต่อกับ ESP8266');
+    }
+  }
+}
+
+async function pollLive() {
+  if (!S.connected && !S.demo) return;
+  try {
+    const raw = await S.backend.live(S.seq);
+    S.seq = raw.seq || S.seq;
+    S.live = normalizeLive(raw);
+    S.live.ecu = !!raw.ecu;
+    renderLive();
+    if (scanTimer && S.connected) scanSamples.push({ ...S.live });
+  } catch (e) { /* keep last values; status loop reports link state */ }
+}
+
+function startDemoMode() {
+  if (S.demo) return;
+  S.demo = true;
+  S.backend = DEMO;
+  S.netFail = 0;
+  setPill('demo', 'DEMO · ข้อมูลจำลอง');
+  log('เข้าสู่โหมด DEMO (ไม่มี ECU จริง)', 'w');
+}
+
+/* ---------- wiring ---------- */
+function setView(v) {
+  S.view = v;
+  ['tele', 'dtc', 'flash', 'health'].forEach(k => $('v-' + k).classList.toggle('hide', k !== v));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('act', t.dataset.v === v));
+  window.scrollTo({ top: 0 });
+}
+
+function vibrate(p) {
+  if (window.MotorBoyNative && typeof MotorBoyNative.vibrate === 'function') MotorBoyNative.vibrate(p);
+  else if (navigator.vibrate) navigator.vibrate(p.split(',').map(Number));
+}
+
+function init() {
+  const tok = ECU_ADAPTER.init();
+  const hasNative = !!(window.MotorBoyNative);
+  log('MotorBoy DocTor S.1 · K-Line ECU · ' + (hasNative ? 'เปิดในแอป' : 'เปิดในเบราว์เซอร์'));
+
+  if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
+  if (window.MotorBoyNative) { initNativeOta(); }
+  else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
+
+  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
+  $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });
+
+  $('btn-read').addEventListener('click', async () => {
+    try { renderDtc(await act('READ DTC', () => S.backend.readDtc())); } catch (e) {}
+  });
+  $('btn-clear').addEventListener('click', async () => {
+    if (!confirm('ยืนยันลบโค้ดปัญหาทั้งหมด?')) return;
+    try {
+      await act('CLEAR DTC', () => S.backend.clearDtc());
+      vibrate('60,80,60');
+      log('ลบ DTC แล้ว', 's');
+      renderDtc(await act('READ DTC', () => S.backend.readDtc()));
+    } catch (e) {}
+  });
+
+  const pick = async (f) => {
+    if (!f) return;
+    if (!/\.bin$/i.test(f.name)) { log('ไฟล์ต้องเป็น .bin', 'e'); return; }
+    try {
+      S.fileName = f.name; S.fileSize = f.size; S.fileLoaded = false; S.fileInfo = null;
+      renderFile(f.name, f.size, null);
+      renderChecksum(null);
+      log('อัปโหลด ' + f.name + ' (' + f.size + ' bytes)');
+      await act('UPLOAD', () => S.backend.upload(f));
+      S.fileLoaded = true;
+      await runChecksum('analyze');
+    } catch (e) { S.fileLoaded = false; S.fileInfo = null; renderChecksum(null); updateSafety(); }
+  };
+  $('file').addEventListener('change', (e) => pick(e.target.files[0]));
+  document.querySelectorAll('.seg-b').forEach(b => b.addEventListener('click', async () => {
+    ckAlgo = b.dataset.algo;
+    document.querySelectorAll('.seg-b').forEach(x => x.classList.toggle('act', x === b));
+    if (S.fileLoaded) { try { await runChecksum('analyze'); } catch (e) {} }
+    else updateSafety();
+  }));
+  $('btn-ck').addEventListener('click', async () => { try { await runChecksum('analyze'); } catch (e) {} });
+  $('btn-fix').addEventListener('click', async () => {
+    if (!confirm('FIX จะแก้ค่า checksum ในไฟล์ .bin ที่อัปโหลดบนอุปกรณ์ (ไม่ได้เขียนลง ECU) ยืนยัน?')) return;
+    try { await runChecksum('fix'); } catch (e) {}
+  });
+  const drop = $('drop');
+  ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
+
+  $('btn-write').addEventListener('click', async () => {
+    if (!confirm('ห้ามปิดสวิตช์กุญแจระหว่างแฟลช! ยืนยันเขียนไฟล์ลง ECU?')) return;
+    try {
+      await act('WRITE', () => S.backend.startFlash(false));
+      log('เริ่มเขียน ECU (ห้ามปิดสวิตช์กุญแจ)', 'w');
+      pollStatus();  // show the new job now, not on the next 1 s tick
+    } catch (e) {}
+  });
+  $('btn-read-ecu').addEventListener('click', async () => {
+    try {
+      await act('READ', () => S.backend.startDump());
+      S.wantDump = true;
+      log('เริ่มดูดไฟล์ ECU', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-save-upload').addEventListener('click', async () => {
+    try { await downloadFile('upload'); } catch (e) { log('บันทึกไฟล์ล้มเหลว: ' + e.message, 'e'); }
+  });
+  $('btn-recovery').addEventListener('click', async () => {
+    if (!confirm('เริ่มกู้ชีพกล่อง (Safe-Speed)? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน')) return;
+    try {
+      await act('RECOVERY', () => S.backend.startFlash(true));
+      log('เริ่มกู้ชีพกล่อง (Safe-Speed)', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-scan').addEventListener('click', startHealthScan);
+  $('btn-abort').addEventListener('click', async () => {
+    try { await act('ABORT', () => S.backend.abort()); pollStatus(); } catch (e) {}
+  });
+
+  setInterval(pollStatus, 1000);
+  setInterval(pollLive, 300);
+  pollStatus();
+  updateSafety();
+  renderLive();
+}
+
+document.addEventListener('DOMContentLoaded', init);
+</script>
 </body>
 </html>

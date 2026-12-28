@@ -1,6 +1,7 @@
 // MotorBoy ECU Ecosystem - ESP8266 firmware
 // Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
 #include <Arduino.h>
+#include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <LittleFS.h>
@@ -12,6 +13,7 @@
 #include "checksum.h"
 #include "livemap.h"
 #include "ecu_flash.h"
+#include "provision.h"
 
 extern "C" uint32_t _FS_start;
 extern "C" uint32_t _FS_end;
@@ -22,8 +24,20 @@ static FlashJob job(kline);
 static live::Data liveData;
 
 void (*FlashJob::hook)() = nullptr;
+bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
+
+// Demo build (-D MB_DEMO): see demoPoll() and the MB_DEMO blocks below.
+static const char* const DEMO_MSG = "โหมดจำลอง (DEMO): ไม่รองรับการอ่าน/เขียน ECU จริง";
+static bool demoBuild() {
+#ifdef MB_DEMO
+  return true;
+#else
+  return false;
+#endif
+}
+
 static bool liveOn = false;
 static uint8_t ecuId[16];
 static size_t ecuIdLen = 0;
@@ -40,21 +54,20 @@ static String otaErr;
 static bool otaFs = false;
 
 // ------------------------------------------------------------------ security
+// The token exists only in the EEPROM record. Before setup there is no token, so nothing matches.
 static bool tokenEquals(const String& v) {
-  const char* t = secrets::APP_TOKEN;
-  size_t n = strlen(t);
-  if (v.length() != n) return false;
+  if (!prov::ready) return false;
+  const String& t = prov::cur.token;
+  if (v.length() != t.length()) return false;
   uint8_t d = 0;
-  for (size_t i = 0; i < n; i++) d |= (uint8_t)(v[i] ^ t[i]);
+  for (size_t i = 0; i < t.length(); i++) d |= (uint8_t)(v[i] ^ t[i]);
   return d == 0;
 }
 
-// Every request must carry the app header (or token). Normal browsers do not -> 403.
+// Only the MotorBoy app can call the API: it must send the app header.
+// No URL token and no alternate header. A browser cannot reach the API or the UI.
 static bool authorized() {
-  if (server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"))) return true;
-  if (server.hasHeader("X-MotorBoy-Token") && tokenEquals(server.header("X-MotorBoy-Token"))) return true;
-  if (server.hasArg("token") && tokenEquals(server.arg("token"))) return true;
-  return false;
+  return server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"));
 }
 
 static void deny() {
@@ -120,6 +133,16 @@ static bool batteryAllowsFlash(String& why) {
 
 static void serveIdle() { server.handleClient(); }
 
+// H2: during a flash job livePoll() is paused, so take a fresh battery reading on demand.
+// Returns false when the reading is missing or at/below BAT_CRIT_V.
+static bool jobBatteryOk() {
+  uint8_t buf[96];
+  size_t n = 0;
+  if (!kline.readTable(cfg::TABLE_ENGINE, buf, n)) return false;
+  liveData.decode(cfg::TABLE_ENGINE, buf, n);
+  return liveData.has[live::BAT] && liveData.val[live::BAT] > cfg::BAT_CRIT_V;
+}
+
 // ------------------------------------------------------------------ static files
 static void handleStatic() {
   if (!authorized()) return deny();
@@ -143,6 +166,7 @@ static void handleStatic() {
 static void apiStatus() {
   DynamicJsonDocument d(1024);
   d["ver"] = MOTORBOY_VERSION;
+  d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
   d["heap"] = ESP.getFreeHeap();
   d["now"] = millis();
@@ -199,7 +223,11 @@ static void apiLive() {
 static void apiConnect() {
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   liveOn = false;
+#ifdef MB_DEMO
+  ecuConnected = true;
+#else
   ecuConnected = kline.initEcu(ecuId, ecuIdLen);
+#endif
   if (!ecuConnected) return sendErr(503, "ECU ไม่ตอบรับ ตรวจสายและสวิตช์กุญแจ");
   failStreak = 0;
   liveOn = true;
@@ -212,6 +240,9 @@ static void apiLiveMode() {
 }
 
 static void apiDtc() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[64];
@@ -235,6 +266,9 @@ static void apiDtc() {
 }
 
 static void apiDtcClear() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[16];
@@ -271,6 +305,9 @@ static void apiChecksum() {
 }
 
 static void apiDumpStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   liveOn = false;
@@ -279,6 +316,9 @@ static void apiDumpStart() {
 }
 
 static void apiFlashStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   bool rec = server.arg("recovery") == "1";
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -419,11 +459,32 @@ static void otaData() {
 }
 
 // ------------------------------------------------------------------ live polling
+// Demo build (-D MB_DEMO): no K-Line. Values sweep slowly so the UI and the app can be
+// checked end to end (setup, live data, OTA) without a car. Flash/DTC are refused.
+#ifdef MB_DEMO
+static void demoPoll() {
+  float ph = (millis() % 20000) / 20000.0f * 6.2831853f;
+  float s = sinf(ph);
+  liveData.val[live::RPM] = 1500.0f + 900.0f * s;
+  liveData.val[live::TPS] = 15.0f + 10.0f * (s + 1.0f) / 2.0f;
+  liveData.val[live::BAT] = 13.9f + 0.2f * sinf(ph * 3.0f);
+  liveData.val[live::ECT] = 88.0f + 4.0f * s;
+  liveData.val[live::O2] = 0.45f + 0.4f * s;
+  liveData.val[live::IGN] = 14.0f + 6.0f * s;
+  liveData.val[live::INJ] = 2.5f + 1.0f * s;
+  for (int i = 0; i < live::N; i++) liveData.has[i] = true;
+}
+#endif
+
 static void livePoll() {
   if (!ecuConnected || !liveOn) return;
   uint32_t now = millis();
   if (now - lastPoll < 110) return;
   lastPoll = now;
+#ifdef MB_DEMO
+  demoPoll();
+  return;
+#endif
   uint8_t tbl = (pollTurn++ & 1) ? cfg::TABLE_O2_IGN : cfg::TABLE_ENGINE;
   uint8_t buf[96];
   size_t n = 0;
@@ -437,11 +498,50 @@ static void livePoll() {
 }
 
 // ------------------------------------------------------------------ setup / loop
+// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
+// with the per-device SSID and password.
 static void setupWifi() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(secrets::WIFI_SSID, secrets::WIFI_PASS, cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  if (prov::ready) {
+    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  } else {
+    WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
+  }
+}
+
+// ------------------------------------------------------------------ first-time setup (no token yet)
+static uint8_t setupFails = 0;  // wrong codes since boot; 5 wrong codes lock setup until restart
+
+static void apiSetupStatus() {
+  DynamicJsonDocument d(128);
+  d["provisioned"] = prov::ready;
+  d["setupPending"] = prov::setupPending();
+  sendJson(d);
+}
+
+static void apiSetup() {
+  if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
+  if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
+  if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
+  StaticJsonDocument<256> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  String code = in["code"].as<String>();
+  if (!prov::codeMatches(code)) {
+    setupFails++;
+    return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
+  }
+  prov::Secrets s = prov::generate();
+  if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
+  LittleFS.remove(prov::kSetupFile);
+  DynamicJsonDocument d(384);
+  d["ok"] = true;
+  d["ssid"] = s.ssid;
+  d["pass"] = s.pass;
+  d["token"] = s.token;
+  sendJson(d);
+  rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
 }
 
 void setup() {
@@ -451,12 +551,16 @@ void setup() {
     LittleFS.format();
     LittleFS.begin();
   }
+  prov::loadSecrets();
   liveData.load();
   setupWifi();
   kline.begin();
   FlashJob::hook = serveIdle;
+  FlashJob::batteryHook = jobBatteryOk;
 
-  server.collectHeaders("X-MotorBoy-App", "X-MotorBoy-Token");
+  server.collectHeaders("X-MotorBoy-App");
+  server.on("/api/setup/status", HTTP_GET, apiSetupStatus);  // no token: needed before setup
+  server.on("/api/setup", HTTP_POST, apiSetup);
 
   route("/api/status", HTTP_GET, apiStatus);
   route("/api/live", HTTP_GET, apiLive);

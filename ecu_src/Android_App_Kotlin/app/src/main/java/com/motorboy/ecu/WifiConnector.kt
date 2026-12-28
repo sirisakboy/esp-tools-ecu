@@ -22,12 +22,14 @@ import androidx.core.content.ContextCompat
  * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * The user never types the password; it is baked into BuildConfig.
+ * The password comes from [CredentialStore] (per device). An empty [pass] means an open
+ * network, which is used only for the one-time setup AP ("MB-SETUP").
  */
 class WifiConnector(
     context: Context,
-    private val ssid: String = BuildConfig.MB_SSID,
-    private val pass: String = BuildConfig.MB_PASS
+    private val ssid: String,
+    private val pass: String,
+    private val hidden: Boolean = true
 ) {
     enum class State { CONNECTING, CONNECTED, LOST, FAILED }
 
@@ -86,11 +88,11 @@ class WifiConnector(
     // ------------------------------------------------------------ Android 10+
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun connectModern() {
-        val specifier = WifiNetworkSpecifier.Builder()
-            .setSsid(ssid)
-            .setWpa2Passphrase(pass)
-            .setIsHiddenSsid(true)
-            .build()
+        val specifier = WifiNetworkSpecifier.Builder().apply {
+            setSsid(ssid)
+            setIsHiddenSsid(hidden)
+            if (pass.isNotEmpty()) setWpa2Passphrase(pass)
+        }.build()
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -144,13 +146,17 @@ class WifiConnector(
 
         val conf = WifiConfiguration().apply {
             SSID = quoted
-            preSharedKey = "\"$pass\""
-            hiddenSSID = true
+            hiddenSSID = hidden
             status = WifiConfiguration.Status.ENABLED
-            allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
-            allowedProtocols.set(WifiConfiguration.Protocol.RSN)
-            allowedPairwiseCiphers.set(WifiConfiguration.PairwiseCipher.CCMP)
-            allowedGroupCiphers.set(WifiConfiguration.GroupCipher.CCMP)
+            if (pass.isNotEmpty()) {
+                preSharedKey = "\"$pass\""
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
+                allowedProtocols.set(WifiConfiguration.Protocol.RSN)
+                allowedPairwiseCiphers.set(WifiConfiguration.PairwiseCipher.CCMP)
+                allowedGroupCiphers.set(WifiConfiguration.GroupCipher.CCMP)
+            } else {
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+            }
         }
         wifi.configuredNetworks?.filter { it.SSID == quoted }?.forEach { wifi.removeNetwork(it.networkId) }
         val id = wifi.addNetwork(conf)

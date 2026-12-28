@@ -22,7 +22,7 @@ class NativeBridge(
     private val vibrator: Vibrator? = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
     @JavascriptInterface
-    fun token(): String = BuildConfig.MB_TOKEN
+    fun token(): String = Ecu.token
 
     @JavascriptInterface
     fun appVersion(): String = BuildConfig.VERSION_NAME

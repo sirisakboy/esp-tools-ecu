@@ -8,18 +8,24 @@
 | `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
-ค่าลับ (SSID / รหัสผ่าน / Token) ถูกสุ่มโดย `build_motorboy_ecu.py` และฝังตรงกันทั้งสองฝั่ง
-ดูที่ `BUILD_INFO.txt` — **ห้ามเผยแพร่**
+**ไม่มีค่าลับใน firmware หรือ APK**
+* `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
+* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
+* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
+* แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
 
 ## 1) ฮาร์ดแวร์
 
 ```
-ESP8266 GPIO15 (TX)  ──► K-Line transceiver TXD  (L9637D / MC33290 / วงจรเทียบเท่า)
-ESP8266 GPIO13 (RX)  ◄── K-Line transceiver RXD
-K-Line transceiver K ──► ขา K-Line ของ ECU Honda (ขั้วต่อ DLC)
-12V รถ ──► บั๊กคอนเวอร์เตอร์ ──► 5V/3.3V ให้ ESP8266 และ transceiver, GND ร่วมกัน
+ESP8266 GPIO15 (TX)  ──► L9637D ขา 4 (TX)
+ESP8266 GPIO13 (RX)  ◄── L9637D ขา 1 (RX)
+L9637D ขา 6 (K) ──► 510 Ω ไป VS  และ ──► ขา K-Line ของ ECU Honda (ขั้วต่อ DLC)
+12V รถ ──► L9637D ขา 7 (VS)  |  บั๊กคอนเวอร์เตอร์ ──► 3.3V ให้ ESP8266 และ L9637D ขา 3 (VCC)  |  GND ร่วมกัน
+⚠ ห้ามใช้ 5V กับ VCC: ขา RX/TX อ้างอิง VCC และ GPIO ของ ESP8266 รับได้เพียง 3.3V
+⚠ L9637D ขา 8 คือ LI (ไม่ใช่ CEN) และขา 2 คือ LO — ดู docs/HARDWARE_PINS.md
 ```
 
+* ใช้ L9637D เท่านั้น (ตาม datasheet ST) ถ้าเปลี่ยนชิป ต้องตรวจ pinout ใหม่
 * ตัว transceiver ส่ง Echo ของ TX กลับมาที่ RX (`cfg::ECHO_EXPECTED = true`) เฟิร์มแวร์ตรวจ Echo ทุกเฟรม
 * GPIO15 ต้องเป็น LOW ตอนบูต ECU อาจเห็นพัลส์ต่ำสั้น ๆ ตอนจ่ายไฟ — ควรจ่ายไฟบอร์ดให้บูตเสร็จก่อนต่อสาย K
 * ใช้ `Serial1` (GPIO2) เป็นช่อง Debug เพราะ UART0 ถูกใช้โดย K-Line
@@ -34,7 +40,8 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 
 * Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
-  (หรือ `X-MotorBoy-Token` / `?token=`) มิฉะนั้นตอบ `403 Forbidden` — เปิดจากเบราว์เซอร์ทั่วไปจึงใช้ไม่ได้
+  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
+* ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
 * Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
   จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
 * Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
@@ -43,7 +50,8 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
   Checksum อัตโนมัติ (SUM16 / SUM32 complement — เลือกจากไฟล์ `/backup_orig.bin` ถ้ามี)
 * ก่อนแฟลชครั้งแรกระบบสำรองไฟล์เดิมไว้ที่ `/backup_orig.bin` อัตโนมัติ
 * Recovery Mode: เขียน `/backup_orig.bin` กลับด้วยบล็อก 64 ไบต์ มี gap ระหว่างไบต์ 2 ms และ retry 6 ครั้ง
-* บล็อกแฟลชเมื่อแบตรถ ≤ 11.5 V หรือไม่มีข้อมูลสดจาก ECU
+* เฟิร์มแวร์บล็อกแฟลชเมื่อแบตรถ ≤ 11.5 V หรือไม่มีข้อมูลสดจาก ECU
+* หน้าเว็บ (UI) ล็อกปุ่มเขียนเมื่อแบต < 12.2 V (เข้มกว่าเฟิร์มแวร์โดยเจตนา)
 * OTA: `POST /update` แบบ multipart — ฟิลด์ `firmware` = สเก็ตช์, ฟิลด์ `filesystem` = ภาพ LittleFS
 
 ### โปรโตคอลที่ต้องยืนยันกับ ECU รุ่นของคุณ
@@ -52,6 +60,20 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 (`0x7B` session, `0x7C` read block, `0x7D` write block) เป็น **MotorBoy block protocol** ที่ต้องตรงกับ
 Kernel/Bootloader ที่รันอยู่บน ECU เป้าหมาย และ offset/สเกลของข้อมูลสด (`include/livemap.h`) เป็นค่าเริ่มต้น
 ควรเทียบกับ ECU จริงบนโต๊ะทดสอบก่อนใช้งานกับรถลูกค้า ทุกค่าเปลี่ยนได้ที่ไฟล์ config เดียว
+
+### โหมด demo (`nodemcuv2_demo`)
+
+- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, รหัสตั้งค่า `DEMO2026` (ไม่ใช้ `setup.json`)
+- Flash / DTC / Dump ตอบ `501` พร้อมข้อความว่าเป็นโหมดจำลอง
+- `pio run -e nodemcuv2_demo -t upload` แล้ว `-t uploadfs`
+- เวอร์ชันใช้สำหรับ OTA ทดสอบ: แก้ `MOTORBOY_VERSION` ทุกครั้งที่เปลี่ยน firmware (สคริปต์ `tools/publish_demo.py` จะไม่ publish ถ้าไบนารีเปลี่ยนแต่เวอร์ชันเดิม)
+- CI job `demo-firmware` build แล้ว commit ไปที่ `firmware/demo/`
+
+### OTA
+
+- แอปอ่าน `MB_OTA_URL` (ใน `gradle.properties`) → `manifest.json` → ดาวน์โหลดไฟล์และตรวจ SHA-256
+- แอปข้ามการดาวน์โหลดถ้า `version` ไม่เปลี่ยน
+- ยังไม่มี signature และ variant guard (ดู `CODE_REVIEW.md` N1, N3)
 
 ## 3) Android App
 
@@ -63,25 +85,18 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 ```
 
 * Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
-* ผู้ใช้ไม่ต้องกรอกรหัสผ่าน (ฝังใน `BuildConfig`)
+* ผู้ใช้กรอกรหัสตั้งค่าที่พิมพ์บนกล่องเพียงครั้งเดียว หลังจากนั้นเชื่อมอัตโนมัติ (รหัสผ่าน/Token เก็บในเครื่อง ไม่ฝังใน APK)
 * WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
   โดเมนอื่นถูกบล็อกทั้งหมด
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`
   เมื่อเชื่อมกล่อง (ออฟไลน์) — ตั้งค่า `MB_OTA_URL` ใน `gradle.properties`
 
-## 4) UI 3 ชั้น (MotorBoy Central V4.1 Balanced)
+## 4) เว็บ UI (ui_v2)
 
-| ชั้น | ไฟล์ | เนื้อหา |
-|---|---|---|
-| L1 CORE | `data/central.css` | โทเคนสี, สเกลตัวอักษร 40/30/16, กริด 8px, โมชัน 280ms |
-| L2 ADAPTER | `data/adapter.js` | `MOTORBOY.PROJECT.GARAGE`, One Face Rule, Universal Guard, Cue dots, Beacon, Haptics, Heartbeat |
-| L3 SKIN | `data/skin-garage.css` | สีเสริม `#FF8C00` / `#8E9BAE` และคอมโพเนนต์งานช่าง |
-
-จุดสัญญาณ 7px (ขอบบน): เวลา (ส้มกะพริบหลัง 23:00) · แบตรถ (ฟ้า >12.1V / ส้ม / แดง ≤11.5V) ·
-แบตมือถือ (ฟ้า >35% / ส้ม / แดง ≤15%) · การเชื่อมต่อ (กะพริบ→นิ่งฟ้า)
-
-ลูกเล่นวิศวกรรม: **K-Line Heartbeat** — เส้นชีพจรวาดจากเวลาตอบกลับจริงของ ECU (เงียบ = เส้นนิ่ง,
-ตอบไว = เต้นสม่ำเสมอสูง, ตอบช้า = เตี้ยสีม่วง) และ **Tactile Progress** — แรงสั่น/จังหวะแสงเปลี่ยนที่ 25/50/75/100%
+- ต้นฉบับ: `ui_v2/index.html` — ไฟล์เดียว ไม่มี dependency ภายนอก ทำงานออฟไลน์
+- `data/index.html` คือสำเนาที่อยู่ในภาพ LittleFS (CI ตรวจว่าเหมือนกันทุกไบต์ด้วย `cmp`)
+- แท็บ: TELEMETRY (ค่าสด), HEALTH (สแกนเซ็นเซอร์ 10 วินาที), DTC, FLASHER (สำรอง/เขียน/Recovery)
+- รายละเอียดการใช้งานดูที่ `docs/USER_MANUAL.md`
 
 ## ข้อควรระวัง
 
