@@ -7,7 +7,12 @@ for base, dirs, files in os.walk(SRC):
     for n in sorted(files):
         full = os.path.join(base, n)
         rel = os.path.relpath(full, SRC).replace(os.sep, "/")
-        text = open(full, encoding="utf-8").read()
+        try:
+            text = open(full, encoding="utf-8").read()
+        except UnicodeDecodeError:
+            # binary files (e.g. gradle-wrapper.jar) cannot be embedded as text templates
+            print("skip binary:", rel)
+            continue
         if "'''" in text:
             sys.exit("triple quote in " + rel)
         if "\r" in text:
@@ -21,3 +26,7 @@ for rel, text in entries:
 out = tpl.replace("#@@FILES@@\n", "".join(body))
 open("build_motorboy_ecu.py", "w", encoding="utf-8").write(out)
 print(len(entries), "files embedded")
+
+# Keep the UI copy used by the website in sync (src/assets is generated, never hand-edited).
+open("src/assets/build_motorboy_ecu.py.txt", "w", encoding="utf-8").write(out)
+print("synced src/assets/build_motorboy_ecu.py.txt")

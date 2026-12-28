@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "predev": "python3 gen/make_sample_zip.py",
     "build": "vite build",
+    "prebuild": "python3 gen/make_sample_zip.py",
     "preview": "vite preview"
   },
   "dependencies": {

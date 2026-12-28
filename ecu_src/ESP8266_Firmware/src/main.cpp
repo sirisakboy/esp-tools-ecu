@@ -22,6 +22,7 @@ static FlashJob job(kline);
 static live::Data liveData;
 
 void (*FlashJob::hook)() = nullptr;
+bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
 static bool liveOn = false;
@@ -119,6 +120,16 @@ static bool batteryAllowsFlash(String& why) {
 }
 
 static void serveIdle() { server.handleClient(); }
+
+// H2: during a flash job livePoll() is paused, so take a fresh battery reading on demand.
+// Returns false when the reading is missing or at/below BAT_CRIT_V.
+static bool jobBatteryOk() {
+  uint8_t buf[96];
+  size_t n = 0;
+  if (!kline.readTable(cfg::TABLE_ENGINE, buf, n)) return false;
+  liveData.decode(cfg::TABLE_ENGINE, buf, n);
+  return liveData.has[live::BAT] && liveData.val[live::BAT] > cfg::BAT_CRIT_V;
+}
 
 // ------------------------------------------------------------------ static files
 static void handleStatic() {
@@ -455,6 +466,7 @@ void setup() {
   setupWifi();
   kline.begin();
   FlashJob::hook = serveIdle;
+  FlashJob::batteryHook = jobBatteryOk;
 
   server.collectHeaders("X-MotorBoy-App", "X-MotorBoy-Token");
 

@@ -9,7 +9,7 @@
 
 enum class JobKind : uint8_t { None, Dump, Flash, Recovery };
 enum class JobState : uint8_t { Idle, Running, Done, Failed, Aborted };
-enum class Phase : uint8_t { Info, Backup, Enter, Erase, Write, Finish, End };
+enum class Phase : uint8_t { Info, Backup, Enter, Erase, Write, Verify, Finish, End };
 
 class FlashJob {
  public:
@@ -18,7 +18,7 @@ class FlashJob {
   Phase phase = Phase::End;
   uint32_t total = 0;
   uint32_t done = 0;
-  char msg[96] = "";
+  char msg[160] = "";
   char stage[10] = "";
 
   explicit FlashJob(KLine& k) : k_(k) {}
@@ -85,6 +85,7 @@ class FlashJob {
       case Phase::Enter: doEnter(); break;
       case Phase::Erase: doErase(); break;
       case Phase::Write: doWrite(); break;
+      case Phase::Verify: doVerify(); break;
       case Phase::Finish: doFinish(); break;
       default: break;
     }
@@ -93,6 +94,9 @@ class FlashJob {
   }
 
   static void (*hook)();
+  // Battery gate: returns true while the car battery is above BAT_CRIT_V.
+  // Installed by main.cpp; checked before erase and periodically during write (H2).
+  static bool (*batteryHook)();
 
  private:
   KLine& k_;
@@ -133,7 +137,8 @@ class FlashJob {
     phase = Phase::End;
   }
 
-  bool tx(uint8_t cmd, const uint8_t* d, size_t n, uint8_t* out, size_t& len, uint32_t to = cfg::RESP_TIMEOUT_MS * 2) {
+  template <size_t N>
+  bool tx(uint8_t cmd, const uint8_t* d, size_t n, uint8_t (&out)[N], size_t& len, uint32_t to = cfg::RESP_TIMEOUT_MS * 2) {
     for (uint8_t i = 0; i <= retries_; i++) {
       if (k_.request(cmd, d, n, out, len, to)) return true;
       uint32_t t0 = millis();
@@ -154,13 +159,15 @@ class FlashJob {
       total = flashSize_;
       return startRead(cfg::F_DUMP, "dump", "กำลังดูดไฟล์ Flash");
     }
-    if (flashSize_ && flashSize_ != imgSize_) {
-      char b[96];
-      snprintf(b, sizeof(b), "ไฟล์ %luKB ไม่ตรงกับ ECU %luKB", (unsigned long)(imgSize_ / 1024), (unsigned long)(flashSize_ / 1024));
+    // H1: never erase unless the ECU has confirmed its flash size AND it matches the image.
+    // A silent ECU (flashSize_ == 0) must not fall through to erase/write.
+    if (!flashSize_) return fail("ECU ไม่ตอบขนาดแฟลช ยกเลิกเพื่อความปลอดภัย (ยังไม่ได้ลบ)");
+    if (flashSize_ != imgSize_) {
+      char b[160];
+      snprintf(b, sizeof(b), "ไฟล์ %luKB ไม่ตรงกับ ECU %luKB (ยังไม่ได้ลบ)", (unsigned long)(imgSize_ / 1024), (unsigned long)(flashSize_ / 1024));
       return fail(b);
     }
     if (!recovery_ && !LittleFS.exists(cfg::F_BACKUP)) {
-      if (!flashSize_) return fail("ECU ไม่ตอบขนาดแฟลช ไม่สามารถสำรองไฟล์เดิมได้");
       total = flashSize_;
       return startRead(cfg::F_BACKUP, "backup", "สำรองไฟล์เดิม /backup_orig.bin");
     }
@@ -236,6 +243,8 @@ class FlashJob {
   }
 
   void doErase() {
+    // H2: re-check the battery with a fresh reading right before the point of no return.
+    if (batteryHook && !batteryHook()) return fail("แบตเตอรี่ต่ำ/ไม่มีข้อมูล ยกเลิกก่อนลบ (ยังไม่ได้ลบ)");
     uint8_t out[16];
     size_t n = 0;
     const uint8_t d[1] = {cfg::SUB_ERASE};
@@ -260,8 +269,45 @@ class FlashJob {
     uint8_t out[16];
     size_t len = 0;
     if (!tx(cfg::CMD_WRITE_BLOCK, d, 4 + n, out, len) || len < 2 || out[0] != cfg::CMD_WRITE_BLOCK || out[1] != 0x00) {
-      char b[96];
+      char b[160];
       snprintf(b, sizeof(b), "เขียนล้มเหลวที่ 0x%06lX — ใช้ Recovery ทันที", (unsigned long)done);
+      return fail(b);
+    }
+    done += n;
+    if (batteryHook && (done / blk_) % 16 == 0 && done < total && !batteryHook())
+      return fail("แบตเตอรี่ตกระหว่างเขียน! ใช้ Recovery ทันที");
+    if (done >= total) {
+      file_.close();
+      beginVerify();
+    }
+  }
+
+  // H3: read the whole image back and compare before declaring success.
+  void beginVerify() {
+    file_ = LittleFS.open(imgPath_, "r");
+    if (!file_) return fail("เปิดไฟล์ภาพเพื่อตรวจสอบไม่ได้ ใช้ Recovery");
+    done = 0;
+    setStage("verify");
+    setMsg("ตรวจสอบข้อมูลในกล่องหลังเขียน (อ่านกลับ)");
+    phase = Phase::Verify;
+  }
+
+  void doVerify() {
+    uint32_t n = total - done;
+    if (n > blk_) n = blk_;
+    uint8_t d[4] = {(uint8_t)(done >> 16), (uint8_t)(done >> 8), (uint8_t)done, (uint8_t)n};
+    uint8_t out[250];
+    size_t len = 0;
+    if (!tx(cfg::CMD_READ_BLOCK, d, 4, out, len) || len != n + 1 || out[0] != cfg::CMD_READ_BLOCK) {
+      char b[160];
+      snprintf(b, sizeof(b), "ตรวจสอบหลังเขียนล้มเหลวที่ 0x%06lX (อ่านกลับไม่ได้) ใช้ Recovery", (unsigned long)done);
+      return fail(b);
+    }
+    uint8_t ref[128];
+    if (!file_.seek(done, SeekSet) || (uint32_t)file_.read(ref, n) != n) return fail("อ่านไฟล์ภาพเพื่อเทียบไม่สำเร็จ");
+    if (memcmp(ref, out + 1, n) != 0) {
+      char b[160];
+      snprintf(b, sizeof(b), "ข้อมูลในกล่องไม่ตรงกับไฟล์ที่ 0x%06lX ใช้ Recovery", (unsigned long)done);
       return fail(b);
     }
     done += n;
@@ -279,7 +325,8 @@ class FlashJob {
     const uint8_t d[1] = {cfg::SUB_FINISH};
     k_.request(cfg::CMD_FLASH_SESSION, d, 1, out, n, 1500);  // ECU may reset without answering
     done = total;
-    setMsg(recovery_ ? "กู้ชีพกล่องสำเร็จ" : "แฟลชสำเร็จ");
+    // Only reached after Verify passed. A silent FINISH only means the ECU reset itself.
+    setMsg(recovery_ ? "กู้ชีพกล่องสำเร็จ (ตรวจสอบแล้ว)" : "แฟลชสำเร็จ (ตรวจสอบแล้ว)");
     state = JobState::Done;
     phase = Phase::End;
   }

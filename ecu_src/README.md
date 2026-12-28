@@ -14,12 +14,15 @@
 ## 1) ฮาร์ดแวร์
 
 ```
-ESP8266 GPIO15 (TX)  ──► K-Line transceiver TXD  (L9637D / MC33290 / วงจรเทียบเท่า)
-ESP8266 GPIO13 (RX)  ◄── K-Line transceiver RXD
-K-Line transceiver K ──► ขา K-Line ของ ECU Honda (ขั้วต่อ DLC)
-12V รถ ──► บั๊กคอนเวอร์เตอร์ ──► 5V/3.3V ให้ ESP8266 และ transceiver, GND ร่วมกัน
+ESP8266 GPIO15 (TX)  ──► L9637D ขา 4 (TX)
+ESP8266 GPIO13 (RX)  ◄── L9637D ขา 1 (RX)
+L9637D ขา 6 (K) ──► 510 Ω ไป VS  และ ──► ขา K-Line ของ ECU Honda (ขั้วต่อ DLC)
+12V รถ ──► L9637D ขา 7 (VS)  |  บั๊กคอนเวอร์เตอร์ ──► 3.3V ให้ ESP8266 และ L9637D ขา 3 (VCC)  |  GND ร่วมกัน
+⚠ ห้ามใช้ 5V กับ VCC: ขา RX/TX อ้างอิง VCC และ GPIO ของ ESP8266 รับได้เพียง 3.3V
+⚠ L9637D ขา 8 คือ LI (ไม่ใช่ CEN) และขา 2 คือ LO — ดู docs/HARDWARE_PINS.md
 ```
 
+* ใช้ L9637D เท่านั้น (ตาม datasheet ST) ถ้าเปลี่ยนชิป ต้องตรวจ pinout ใหม่
 * ตัว transceiver ส่ง Echo ของ TX กลับมาที่ RX (`cfg::ECHO_EXPECTED = true`) เฟิร์มแวร์ตรวจ Echo ทุกเฟรม
 * GPIO15 ต้องเป็น LOW ตอนบูต ECU อาจเห็นพัลส์ต่ำสั้น ๆ ตอนจ่ายไฟ — ควรจ่ายไฟบอร์ดให้บูตเสร็จก่อนต่อสาย K
 * ใช้ `Serial1` (GPIO2) เป็นช่อง Debug เพราะ UART0 ถูกใช้โดย K-Line
