@@ -10,7 +10,7 @@ const check = (n, c) => { if (!c) fails++; console.log((c ? 'PASS ' : 'FAIL ') +
   const calls = [];
   let info = { enabled: true, version: '4.2.0', fwReady: true, fsReady: false };
   const dom = new JSDOM(require('fs').readFileSync(PAGE_PATH, 'utf8'), {
-    runScripts: 'dangerously', url: 'http://127.0.0.1:9/?token=tok', pretendToBeVisual: true,
+    runScripts: 'dangerously', url: 'http://127.0.0.1:9/', pretendToBeVisual: true,
     beforeParse(w) {
       w.scrollTo = () => {}; w.confirm = () => true;
       w.fetch = () => new Promise(() => {});           // link never answers; we only test the native path

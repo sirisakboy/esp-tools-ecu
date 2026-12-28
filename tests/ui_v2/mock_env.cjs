@@ -35,7 +35,7 @@ const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'applic
 
 http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
-  const auth = req.headers['x-motorboy-app'] === TOKEN || u.searchParams.get('token') === TOKEN;
+  const auth = req.headers['x-motorboy-app'] === TOKEN;  // header only, same as firmware
   if (u.pathname === '/' || u.pathname === '/index.html') {
     if (!auth) { res.writeHead(403); return res.end('403 Forbidden'); }
     res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(html);

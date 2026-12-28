@@ -8,8 +8,11 @@
 | `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
-ค่าลับ (SSID / รหัสผ่าน / Token) ถูกสุ่มโดย `build_motorboy_ecu.py` และฝังตรงกันทั้งสองฝั่ง
-ดูที่ `BUILD_INFO.txt` — **ห้ามเผยแพร่**
+**ไม่มีค่าลับใน firmware หรือ APK**
+* `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
+* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
+* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
+* แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
 
 ## 1) ฮาร์ดแวร์
 
@@ -37,7 +40,8 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 
 * Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
-  (หรือ `X-MotorBoy-Token` / `?token=`) มิฉะนั้นตอบ `403 Forbidden` — เปิดจากเบราว์เซอร์ทั่วไปจึงใช้ไม่ได้
+  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
+* ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
 * Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
   จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
 * Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
@@ -66,7 +70,7 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 ```
 
 * Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
-* ผู้ใช้ไม่ต้องกรอกรหัสผ่าน (ฝังใน `BuildConfig`)
+* ผู้ใช้กรอกรหัสตั้งค่าที่พิมพ์บนกล่องเพียงครั้งเดียว หลังจากนั้นเชื่อมอัตโนมัติ (รหัสผ่าน/Token เก็บในเครื่อง ไม่ฝังใน APK)
 * WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
   โดเมนอื่นถูกบล็อกทั้งหมด
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`

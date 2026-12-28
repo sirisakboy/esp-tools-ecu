@@ -19,8 +19,9 @@ async function scanCase(label, env, expect) {
   await sleep(600);
   const base = 'http://127.0.0.1:' + port;
   const dom = new JSDOM(require('fs').readFileSync(PAGE_PATH, 'utf8'), {
-    runScripts: 'dangerously', pretendToBeVisual: true, url: base + '/?token=tok',
+    runScripts: 'dangerously', pretendToBeVisual: true, url: base + '/',
     beforeParse(w) {
+      w.sessionStorage.setItem('mb.token', 'tok');
       w.confirm = () => true; w.scrollTo = () => {};
       // a poll timer can fire after close(); keep that from killing the runner
       w.addEventListener('error', (e) => { e.preventDefault(); });

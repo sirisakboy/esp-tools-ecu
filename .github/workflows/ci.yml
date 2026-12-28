@@ -77,8 +77,8 @@ jobs:
           git diff --exit-code
           test -z "$(git status --porcelain)" || { git status --porcelain; echo "::error::generated files are out of date; run gen/embed.py and commit"; exit 1; }
 
-  # 4) Firmware compile. secrets.h is gitignored, so a placeholder is generated for compile only.
-  #    The placeholder is never shipped; real builds use the generator's per-build secrets.
+  # 4) Firmware compile. No secret is compiled in: Wi-Fi name, password and app token are
+  #    created on the device at first setup (see include/provision.h).
   firmware:
     runs-on: ubuntu-latest
     steps:
@@ -88,18 +88,6 @@ jobs:
           python-version: "3.12"
       - name: Install PlatformIO
         run: pip install platformio
-      - name: Create compile-only secrets.h
-        working-directory: ecu_src/ESP8266_Firmware
-        run: |
-          mkdir -p include
-          cat > include/secrets.h <<'EOF'
-          #pragma once
-          namespace secrets {
-          constexpr char WIFI_SSID[] = "CI-PLACEHOLDER";
-          constexpr char WIFI_PASS[] = "ci-placeholder-pass";
-          constexpr char APP_TOKEN[] = "ci-placeholder-token";
-          }  // namespace secrets
-          EOF
       - name: Build nodemcuv2
         working-directory: ecu_src/ESP8266_Firmware
         run: pio run -e nodemcuv2

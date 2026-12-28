@@ -33,8 +33,9 @@ button{font:inherit;color:inherit}
 /* top bar */
 .top{position:fixed;top:0;left:0;right:0;z-index:10;height:52px;display:flex;align-items:center;justify-content:space-between;
   padding:0 14px;background:rgba(9,12,16,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
-.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis;margin-right:10px}
-.pill{white-space:nowrap;flex-shrink:0}
+.top{gap:10px}
+.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.pill{white-space:nowrap;flex:0 0 auto;max-width:55%;min-width:0;overflow:hidden}
 .brand b{color:var(--cy)}
 .pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);border-radius:999px;
   padding:6px 12px;font:600 11px var(--mono);letter-spacing:.08em;cursor:pointer}
@@ -46,7 +47,9 @@ button{font:inherit;color:inherit}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
-@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px} }
+@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px;gap:8px} }
+/* 320-360 px phones: keep brand + status pill on one row without overlapping */
+@media (max-width:360px){ .brand{font-size:10px;letter-spacing:0} .pill{font-size:9px;padding:4px 7px;gap:5px} .pill .dot{width:6px;height:6px} .top{padding:0 8px;gap:6px} }
 
 /* bottom tabs */
 .tabs{position:fixed;bottom:0;left:0;right:0;z-index:10;display:grid;grid-template-columns:repeat(4,1fr);
@@ -287,7 +290,7 @@ button{font:inherit;color:inherit}
 /* =====================================================================
  * ECU_ADAPTER — the ONLY module that talks to the firmware.
  * Transport: REST polling (the firmware has no WebSocket endpoint).
- * Every request carries X-MotorBoy-App; token comes from ?token=,
+ * Every request carries X-MotorBoy-App; token comes from
  * sessionStorage, or the Android bridge window.MotorBoyNative.token().
  *
  * To remap JSON keys: edit keyMap below (firmware key -> UI key).
@@ -303,14 +306,11 @@ const ECU_ADAPTER = (() => {
     set(v) { try { sessionStorage.setItem(TOKEN_KEY, v); } catch (e) {} },
   };
 
+  // No token in the URL (it would leak into history and bookmarks). The Android app supplies it
+  // through the bridge; the session copy is only for an app shell that stores it.
   function initToken() {
-    const q = new URLSearchParams(location.search).get('token');
-    if (q) {
-      store.set(q);
-      try { history.replaceState(null, '', location.pathname); } catch (e) {}
-    }
     const native = window.MotorBoyNative && typeof MotorBoyNative.token === 'function' ? MotorBoyNative.token() : '';
-    token = q || native || store.get();
+    token = native || store.get();
     return token;
   }
 
@@ -913,7 +913,7 @@ function init() {
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
   if (window.MotorBoyNative) { initNativeOta(); }
-  else if (!tok && !hasNative) log('ไม่พบ token ใน URL: ต้องเปิดจากอุปกรณ์ด้วยลิงก์ที่มี ?token=', 'w');
+  else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
   $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });

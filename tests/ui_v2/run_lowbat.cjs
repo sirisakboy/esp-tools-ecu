@@ -3,8 +3,8 @@ const { JSDOM } = require('jsdom');
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 (async () => {
   const dom = new JSDOM(require('fs').readFileSync(PAGE_PATH, 'utf8'), {
-    runScripts: 'dangerously', url: 'http://127.0.0.1:8766/?token=tok', pretendToBeVisual: true,
-    beforeParse(w) { w.confirm = () => true; w.scrollTo = () => {}; w.fetch = async (p, o = {}) => {
+    runScripts: 'dangerously', url: 'http://127.0.0.1:8766/', pretendToBeVisual: true,
+    beforeParse(w) { w.sessionStorage.setItem('mb.token', 'tok'); w.confirm = () => true; w.scrollTo = () => {}; w.fetch = async (p, o = {}) => {
         if (o.body && o.body.entries) {  // jsdom FormData -> Node FormData
           const fd = new FormData();
           for (const [k, v] of o.body.entries()) {

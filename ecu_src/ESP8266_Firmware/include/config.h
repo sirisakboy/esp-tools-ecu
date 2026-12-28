@@ -1,7 +1,6 @@
 // MotorBoy ECU Ecosystem - central firmware configuration
 #pragma once
 #include <Arduino.h>
-#include "secrets.h"
 
 #ifndef MOTORBOY_VERSION
 #define MOTORBOY_VERSION "@@VERSION@@"

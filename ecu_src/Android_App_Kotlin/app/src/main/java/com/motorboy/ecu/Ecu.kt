@@ -13,11 +13,15 @@ object Ecu {
     @Volatile
     var network: Network? = null
 
-    /** Opens a connection to the ECU with the app-exclusive secret header attached. */
+    /** Per-device app token, loaded from [CredentialStore] (never compiled into the APK). */
+    @Volatile
+    var token: String = ""
+
+    /** Opens a connection to the ECU with the app secret header attached. */
     fun open(path: String, connectTimeout: Int = 6000, readTimeout: Int = 20000): HttpURLConnection {
         val url = URL(BASE + path)
         val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
-        conn.setRequestProperty(HEADER, BuildConfig.MB_TOKEN)
+        conn.setRequestProperty(HEADER, token)
         conn.connectTimeout = connectTimeout
         conn.readTimeout = readTimeout
         return conn

@@ -4,17 +4,18 @@
 build_motorboy_ecu.py  --  MotorBoy ECU Ecosystem V4.1 builder
 ==============================================================
 
-Creates the full project tree, injects unique secrets (hidden SSID, Wi-Fi password,
-app token) into BOTH the ESP8266 firmware and the Android app, packs everything
-into MotorBoy_ECU_Ecosystem_V4.1.zip and (optionally) builds / uploads it.
+Creates the project tree, packs it into MotorBoy_ECU_Ecosystem_V4.1.zip and (optionally)
+builds / uploads it. No Wi-Fi secret or app token is compiled into the firmware or the APK.
+Each box gets a one-time SETUP CODE (data/setup.json on LittleFS, printed here and in
+BUILD_INFO.txt). The app asks for that code once; the ECU then generates its own SSID,
+Wi-Fi password and app token, stores them in EEPROM and deletes setup.json.
 
     python build_motorboy_ecu.py                       # generate folder + .zip
     python build_motorboy_ecu.py --build               # + pio run / buildfs / gradle assembleRelease
     python build_motorboy_ecu.py --build --upload      # + flash the ESP8266 (firmware + LittleFS)
     python build_motorboy_ecu.py --upload --port COM5  # explicit serial port
 
-Secrets are stored in <out>/MotorBoy_ECU_Ecosystem_V4.1/BUILD_INFO.json and are re-used on
-the next run (so already-flashed boards keep matching the app). Use --new-secrets to rotate.
+The setup code is re-used on the next run (until --new-secrets rotates it).
 
 Only the Python standard library is required.
 """
@@ -33,6 +34,7 @@ from datetime import datetime
 
 VERSION = "4.1.0"
 PACKAGE = "MotorBoy_ECU_Ecosystem_V4.1"
+SETUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I: easy to read off the box
 PIO_ENV = "nodemcuv2"
 
 # --------------------------------------------------------------------------------------
@@ -49,8 +51,11 @@ FILES = {
 | `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
-ค่าลับ (SSID / รหัสผ่าน / Token) ถูกสุ่มโดย `build_motorboy_ecu.py` และฝังตรงกันทั้งสองฝั่ง
-ดูที่ `BUILD_INFO.txt` — **ห้ามเผยแพร่**
+**ไม่มีค่าลับใน firmware หรือ APK**
+* `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
+* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
+* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
+* แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
 
 ## 1) ฮาร์ดแวร์
 
@@ -78,7 +83,8 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 
 * Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
-  (หรือ `X-MotorBoy-Token` / `?token=`) มิฉะนั้นตอบ `403 Forbidden` — เปิดจากเบราว์เซอร์ทั่วไปจึงใช้ไม่ได้
+  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
+* ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
 * Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
   จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
 * Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
@@ -107,7 +113,7 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 ```
 
 * Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
-* ผู้ใช้ไม่ต้องกรอกรหัสผ่าน (ฝังใน `BuildConfig`)
+* ผู้ใช้กรอกรหัสตั้งค่าที่พิมพ์บนกล่องเพียงครั้งเดียว หลังจากนั้นเชื่อมอัตโนมัติ (รหัสผ่าน/Token เก็บในเครื่อง ไม่ฝังใน APK)
 * WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
   โดเมนอื่นถูกบล็อกทั้งหมด
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`
@@ -144,7 +150,7 @@ local.properties
 }
 ''',
     'Android_App_Kotlin/gradle.properties': r'''# Committed build settings (no secrets here).
-# The builder writes MB_SSID / MB_PASS / MB_TOKEN into the generated copy only.
+# Per-device secrets are NOT built in: the app receives them during first-time setup.
 org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
 android.useAndroidX=true
 kotlin.code.style=official
@@ -459,9 +465,6 @@ android {
         versionCode = 41
         versionName = "@@VERSION@@"
 
-        buildConfigField("String", "MB_SSID", "\"${prop("MB_SSID")}\"")
-        buildConfigField("String", "MB_PASS", "\"${prop("MB_PASS")}\"")
-        buildConfigField("String", "MB_TOKEN", "\"${prop("MB_TOKEN")}\"")
         buildConfigField("String", "MB_OTA_URL", "\"${prop("MB_OTA_URL")}\"")
     }
 
@@ -532,6 +535,38 @@ dependencies {
     </application>
 </manifest>
 ''',
+    'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/CredentialStore.kt': r'''package com.motorboy.ecu
+
+import android.content.Context
+
+/** Per-device secrets issued by the ECU during first-time setup. */
+data class Credentials(val ssid: String, val pass: String, val token: String)
+
+/**
+ * Stores the device secrets in this app's private preferences (not in the APK, not in the repo).
+ * android:allowBackup="false" in the manifest keeps the token out of cloud backups.
+ */
+object CredentialStore {
+    private const val PREFS = "motorboy_device"
+
+    fun load(ctx: Context): Credentials? {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ssid = p.getString("ssid", null) ?: return null
+        val pass = p.getString("pass", null) ?: return null
+        val token = p.getString("token", null) ?: return null
+        if (ssid.isEmpty() || pass.length < 8 || token.length < 32) return null
+        return Credentials(ssid, pass, token)
+    }
+
+    fun save(ctx: Context, c: Credentials) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("ssid", c.ssid)
+            .putString("pass", c.pass)
+            .putString("token", c.token)
+            .commit()
+    }
+}
+''',
     'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/Ecu.kt': r'''package com.motorboy.ecu
 
 import android.net.Network
@@ -547,11 +582,15 @@ object Ecu {
     @Volatile
     var network: Network? = null
 
-    /** Opens a connection to the ECU with the app-exclusive secret header attached. */
+    /** Per-device app token, loaded from [CredentialStore] (never compiled into the APK). */
+    @Volatile
+    var token: String = ""
+
+    /** Opens a connection to the ECU with the app secret header attached. */
     fun open(path: String, connectTimeout: Int = 6000, readTimeout: Int = 20000): HttpURLConnection {
         val url = URL(BASE + path)
         val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
-        conn.setRequestProperty(HEADER, BuildConfig.MB_TOKEN)
+        conn.setRequestProperty(HEADER, token)
         conn.connectTimeout = connectTimeout
         conn.readTimeout = readTimeout
         return conn
@@ -569,6 +608,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.InputType
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -582,6 +622,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -589,6 +630,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import kotlin.concurrent.thread
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -601,6 +643,11 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var wifi: WifiConnector
     private lateinit var ota: OtaManager
+    private lateinit var setupPanel: LinearLayout
+    private lateinit var setupStatus: TextView
+    private lateinit var codeInput: EditText
+    private lateinit var setupBtn: Button
+    private var setupBusy = false
     private var pageLoaded = false
     private var chooserCb: ValueCallback<Array<Uri>>? = null
 
@@ -689,9 +736,39 @@ class MainActivity : AppCompatActivity() {
             addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 32 })
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // first-time setup panel (shown only while the device has no credentials yet)
+        setupStatus = TextView(this).apply {
+            setTextColor(Color.parseColor("#ECEAF4")); textSize = 15f; gravity = Gravity.CENTER
+        }
+        codeInput = EditText(this).apply {
+            hint = "รหัสบนกล่อง เช่น ABCD-EFGH"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            gravity = Gravity.CENTER; textSize = 20f
+        }
+        setupBtn = Button(this).apply {
+            text = "ตั้งค่ากล่อง"
+            setOnClickListener { runSetup() }
+        }
+        setupPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0A0A12"))
+            setPadding(48, 48, 48, 48)
+            visibility = View.GONE
+            addView(TextView(this@MainActivity).apply {
+                text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
+                setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            addView(setupStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
+            addView(codeInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 24 })
+            addView(setupBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 24 })
+        }
+        root.addView(setupPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
-        wifi = WifiConnector(this)
         ContextCompat.registerReceiver(this, batteryRx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
@@ -717,6 +794,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startWifi() {
+        val c = CredentialStore.load(this)
+        if (c == null) {
+            showSetup()
+            return
+        }
+        Ecu.token = c.token
+        wifi = WifiConnector(this, c.ssid, c.pass)
         wifi.connect { state, detail ->
             when (state) {
                 WifiConnector.State.CONNECTING -> status.text = getString(R.string.connecting)
@@ -731,9 +815,70 @@ class MainActivity : AppCompatActivity() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
         if (!pageLoaded) {
-            web.loadUrl(Ecu.BASE + "/", mapOf(Ecu.HEADER to BuildConfig.MB_TOKEN))
+            web.loadUrl(Ecu.BASE + "/", mapOf(Ecu.HEADER to Ecu.token))
         } else {
             web.reload()
+        }
+    }
+
+    // ------------------------------------------------------------------ first-time setup
+    private fun showSetup() {
+        overlay.visibility = View.GONE
+        setupPanel.visibility = View.VISIBLE
+        setupBtn.isEnabled = true
+        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)"
+    }
+
+    private fun setupFailed(msg: String) {
+        setupBusy = false
+        setupBtn.isEnabled = true
+        setupStatus.text = "ตั้งค่าไม่สำเร็จ: $msg"
+    }
+
+    /** Joins the open MB-SETUP AP, sends the one-time code, stores the issued secrets. */
+    private fun runSetup() {
+        if (setupBusy) return
+        val code = codeInput.text.toString().trim()
+        if (code.length < 6) { setupStatus.text = "รหัสสั้นเกินไป"; return }
+        setupBusy = true
+        setupBtn.isEnabled = false
+        setupStatus.text = "กำลังเชื่อมต่อ MB-SETUP..."
+        val setupNet = WifiConnector(this, "MB-SETUP", "", hidden = false)
+        setupNet.connect { state, detail ->
+            when (state) {
+                WifiConnector.State.CONNECTING -> Unit
+                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, setupNet) }
+                WifiConnector.State.LOST, WifiConnector.State.FAILED -> if (setupBusy) setupFailed("เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)")
+            }
+        }
+    }
+
+    private fun postSetup(code: String, net: WifiConnector) {
+        try {
+            val c = Ecu.open("/api/setup", 6000, 15000)
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray(Charsets.UTF_8)) }
+            val http = c.responseCode
+            val body = (if (http in 200..299) c.inputStream else c.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            c.disconnect()
+            val j = JSONObject(body)
+            if (http != 200 || !j.optBoolean("ok", false)) {
+                runOnUiThread { setupFailed(j.optString("error", "HTTP $http")) }
+                return
+            }
+            CredentialStore.save(this, Credentials(j.getString("ssid"), j.getString("pass"), j.getString("token")))
+            runOnUiThread {
+                setupBusy = false
+                net.disconnect()
+                setupPanel.visibility = View.GONE
+                codeInput.setText("")
+                begin()  // the ECU restarts with the new Wi-Fi; the normal connect flow takes over
+            }
+        } catch (e: Exception) {
+            runOnUiThread { net.disconnect(); setupFailed(e.message ?: "ผิดพลาด") }
         }
     }
 
@@ -766,7 +911,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
-        wifi.disconnect()
+        if (::wifi.isInitialized) wifi.disconnect()
         web.destroy()
         super.onDestroy()
     }
@@ -796,7 +941,7 @@ class NativeBridge(
     private val vibrator: Vibrator? = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
     @JavascriptInterface
-    fun token(): String = BuildConfig.MB_TOKEN
+    fun token(): String = Ecu.token
 
     @JavascriptInterface
     fun appVersion(): String = BuildConfig.VERSION_NAME
@@ -1167,12 +1312,14 @@ import androidx.core.content.ContextCompat
  * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * The user never types the password; it is baked into BuildConfig.
+ * The password comes from [CredentialStore] (per device). An empty [pass] means an open
+ * network, which is used only for the one-time setup AP ("MB-SETUP").
  */
 class WifiConnector(
     context: Context,
-    private val ssid: String = BuildConfig.MB_SSID,
-    private val pass: String = BuildConfig.MB_PASS
+    private val ssid: String,
+    private val pass: String,
+    private val hidden: Boolean = true
 ) {
     enum class State { CONNECTING, CONNECTED, LOST, FAILED }
 
@@ -1231,11 +1378,11 @@ class WifiConnector(
     // ------------------------------------------------------------ Android 10+
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun connectModern() {
-        val specifier = WifiNetworkSpecifier.Builder()
-            .setSsid(ssid)
-            .setWpa2Passphrase(pass)
-            .setIsHiddenSsid(true)
-            .build()
+        val specifier = WifiNetworkSpecifier.Builder().apply {
+            setSsid(ssid)
+            setIsHiddenSsid(hidden)
+            if (pass.isNotEmpty()) setWpa2Passphrase(pass)
+        }.build()
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -1289,13 +1436,17 @@ class WifiConnector(
 
         val conf = WifiConfiguration().apply {
             SSID = quoted
-            preSharedKey = "\"$pass\""
-            hiddenSSID = true
+            hiddenSSID = hidden
             status = WifiConfiguration.Status.ENABLED
-            allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
-            allowedProtocols.set(WifiConfiguration.Protocol.RSN)
-            allowedPairwiseCiphers.set(WifiConfiguration.PairwiseCipher.CCMP)
-            allowedGroupCiphers.set(WifiConfiguration.GroupCipher.CCMP)
+            if (pass.isNotEmpty()) {
+                preSharedKey = "\"$pass\""
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
+                allowedProtocols.set(WifiConfiguration.Protocol.RSN)
+                allowedPairwiseCiphers.set(WifiConfiguration.PairwiseCipher.CCMP)
+                allowedGroupCiphers.set(WifiConfiguration.GroupCipher.CCMP)
+            } else {
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+            }
         }
         wifi.configuredNetworks?.filter { it.SSID == quoted }?.forEach { wifi.removeNetwork(it.networkId) }
         val id = wifi.addNetwork(conf)
@@ -1465,8 +1616,9 @@ button{font:inherit;color:inherit}
 /* top bar */
 .top{position:fixed;top:0;left:0;right:0;z-index:10;height:52px;display:flex;align-items:center;justify-content:space-between;
   padding:0 14px;background:rgba(9,12,16,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
-.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis;margin-right:10px}
-.pill{white-space:nowrap;flex-shrink:0}
+.top{gap:10px}
+.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.pill{white-space:nowrap;flex:0 0 auto;max-width:55%;min-width:0;overflow:hidden}
 .brand b{color:var(--cy)}
 .pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);border-radius:999px;
   padding:6px 12px;font:600 11px var(--mono);letter-spacing:.08em;cursor:pointer}
@@ -1478,7 +1630,9 @@ button{font:inherit;color:inherit}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
-@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px} }
+@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px;gap:8px} }
+/* 320-360 px phones: keep brand + status pill on one row without overlapping */
+@media (max-width:360px){ .brand{font-size:10px;letter-spacing:0} .pill{font-size:9px;padding:4px 7px;gap:5px} .pill .dot{width:6px;height:6px} .top{padding:0 8px;gap:6px} }
 
 /* bottom tabs */
 .tabs{position:fixed;bottom:0;left:0;right:0;z-index:10;display:grid;grid-template-columns:repeat(4,1fr);
@@ -1719,7 +1873,7 @@ button{font:inherit;color:inherit}
 /* =====================================================================
  * ECU_ADAPTER — the ONLY module that talks to the firmware.
  * Transport: REST polling (the firmware has no WebSocket endpoint).
- * Every request carries X-MotorBoy-App; token comes from ?token=,
+ * Every request carries X-MotorBoy-App; token comes from
  * sessionStorage, or the Android bridge window.MotorBoyNative.token().
  *
  * To remap JSON keys: edit keyMap below (firmware key -> UI key).
@@ -1735,14 +1889,11 @@ const ECU_ADAPTER = (() => {
     set(v) { try { sessionStorage.setItem(TOKEN_KEY, v); } catch (e) {} },
   };
 
+  // No token in the URL (it would leak into history and bookmarks). The Android app supplies it
+  // through the bridge; the session copy is only for an app shell that stores it.
   function initToken() {
-    const q = new URLSearchParams(location.search).get('token');
-    if (q) {
-      store.set(q);
-      try { history.replaceState(null, '', location.pathname); } catch (e) {}
-    }
     const native = window.MotorBoyNative && typeof MotorBoyNative.token === 'function' ? MotorBoyNative.token() : '';
-    token = q || native || store.get();
+    token = native || store.get();
     return token;
   }
 
@@ -2345,7 +2496,7 @@ function init() {
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
   if (window.MotorBoyNative) { initNativeOta(); }
-  else if (!tok && !hasNative) log('ไม่พบ token ใน URL: ต้องเปิดจากอุปกรณ์ด้วยลิงก์ที่มี ?token=', 'w');
+  else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
   $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });
@@ -2561,7 +2712,6 @@ inline bool fix(const char* path, Algo want, Report& r) {
     'ESP8266_Firmware/include/config.h': r'''// MotorBoy ECU Ecosystem - central firmware configuration
 #pragma once
 #include <Arduino.h>
-#include "secrets.h"
 
 #ifndef MOTORBOY_VERSION
 #define MOTORBOY_VERSION "@@VERSION@@"
@@ -3232,6 +3382,149 @@ struct Data {
 
 }  // namespace live
 ''',
+    'ESP8266_Firmware/include/provision.h': r'''// Per-device secrets: Wi-Fi SSID / password and the app token.
+//
+// Nothing secret is compiled into the firmware image, so a released .bin can be published.
+// Secrets live in the EEPROM sector (flash 0x405FB000, the sector after LittleFS). That sector is separate from LittleFS,
+// so an LittleFS OTA (UI update) does not erase them. Factory setup writes /setup.json into
+// LittleFS (one-time setup code printed on the box). The app sends the code once; the device
+// then generates the secrets, stores them, deletes /setup.json and reboots.
+#pragma once
+#include <Arduino.h>
+#include <EEPROM.h>
+#include <LittleFS.h>
+#include <stddef.h>
+#include <ctype.h>
+#include <string.h>
+
+namespace prov {
+
+static const char* kSetupFile = "/setup.json";
+static const char* kSetupSsid = "MB-SETUP";  // open AP used only until setup is done
+static const uint32_t kMagic = 0x4D424B31UL;  // "MBK1"
+
+struct Record {
+  uint32_t magic;
+  char ssid[33];
+  char pass[65];
+  char token[65];
+  uint32_t crc;
+};
+
+struct Secrets {
+  String ssid, pass, token;
+};
+
+static bool ready = false;  // true once the EEPROM record is valid
+static Secrets cur;
+
+inline uint32_t crc32(const uint8_t* d, size_t n) {
+  uint32_t c = 0xFFFFFFFFUL;
+  for (size_t i = 0; i < n; i++) {
+    c ^= d[i];
+    for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320UL & (0UL - (c & 1UL)));
+  }
+  return ~c;
+}
+
+inline uint32_t hwRandom() {  // ESP8266 hardware RNG register
+  return *reinterpret_cast<volatile uint32_t*>(0x3FF20E44UL);
+}
+
+inline bool loadSecrets() {
+  EEPROM.begin(sizeof(Record));
+  Record r;
+  EEPROM.get(0, r);
+  ready = false;
+  if (r.magic != kMagic) return false;
+  if (crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc)) != r.crc) return false;
+  r.ssid[32] = r.pass[64] = r.token[64] = 0;
+  cur.ssid = r.ssid;
+  cur.pass = r.pass;
+  cur.token = r.token;
+  ready = cur.token.length() >= 32 && cur.ssid.length() > 0;
+  return ready;
+}
+
+inline bool saveSecrets(const Secrets& s) {
+  if (s.ssid.length() > 32 || s.pass.length() < 8 || s.pass.length() > 63 || s.token.length() < 32 || s.token.length() > 64) return false;
+  Record r;
+  memset(&r, 0, sizeof(r));
+  r.magic = kMagic;
+  strncpy(r.ssid, s.ssid.c_str(), 32);
+  strncpy(r.pass, s.pass.c_str(), 64);
+  strncpy(r.token, s.token.c_str(), 64);
+  r.crc = crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc));
+  EEPROM.begin(sizeof(Record));
+  EEPROM.put(0, r);
+  if (!EEPROM.commit()) return false;
+  return loadSecrets();
+}
+
+// Random values from the hardware RNG (SSID suffix, Wi-Fi password, app token).
+inline String randomHex(size_t n) {
+  String out;
+  const char* hex = "0123456789abcdef";
+  while (out.length() < n) {
+    uint32_t v = hwRandom();
+    for (int i = 0; i < 8 && out.length() < n; i++, v >>= 4) out += hex[v & 0xF];
+  }
+  return out;
+}
+
+inline String randomPass(size_t n) {
+  static const char alphabet[] = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  String out;
+  while (out.length() < n) {
+    uint32_t v = hwRandom();
+    out += alphabet[v % (sizeof(alphabet) - 1)];
+  }
+  return out;
+}
+
+inline Secrets generate() {
+  Secrets s;
+  s.ssid = "MB-" + randomHex(8);
+  s.pass = randomPass(16);
+  s.token = randomHex(32);
+  return s;
+}
+
+// Setup code: stored by the factory build as {"code":"XXXX-XXXX"}. Compared case-insensitively,
+// ignoring '-' and spaces.
+inline String normalizeCode(const String& in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '-' || c == ' ') continue;
+    out += (char)toupper(c);
+  }
+  return out;
+}
+
+inline bool setupPending() { return LittleFS.exists(kSetupFile); }
+
+inline bool codeMatches(const String& entered) {
+  File f = LittleFS.open(kSetupFile, "r");
+  if (!f) return false;
+  String body = f.readString();
+  f.close();
+  int k = body.indexOf("\"code\"");
+  if (k < 0) return false;
+  int q1 = body.indexOf('"', body.indexOf(':', k) + 1);
+  if (q1 < 0) return false;
+  int q2 = body.indexOf('"', q1 + 1);
+  if (q2 < 0) return false;
+  String want = normalizeCode(body.substring(q1 + 1, q2));
+  String got = normalizeCode(entered);
+  if (want.length() < 6 || want.length() != got.length()) return false;
+  uint8_t d = 0;
+  for (size_t i = 0; i < want.length(); i++) d |= (uint8_t)(want[i] ^ got[i]);
+  return d == 0;
+}
+
+}  // namespace prov
+''',
     'ESP8266_Firmware/src/main.cpp': r'''// MotorBoy ECU Ecosystem - ESP8266 firmware
 // Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
 #include <Arduino.h>
@@ -3246,6 +3539,7 @@ struct Data {
 #include "checksum.h"
 #include "livemap.h"
 #include "ecu_flash.h"
+#include "provision.h"
 
 extern "C" uint32_t _FS_start;
 extern "C" uint32_t _FS_end;
@@ -3275,21 +3569,20 @@ static String otaErr;
 static bool otaFs = false;
 
 // ------------------------------------------------------------------ security
+// The token exists only in the EEPROM record. Before setup there is no token, so nothing matches.
 static bool tokenEquals(const String& v) {
-  const char* t = secrets::APP_TOKEN;
-  size_t n = strlen(t);
-  if (v.length() != n) return false;
+  if (!prov::ready) return false;
+  const String& t = prov::cur.token;
+  if (v.length() != t.length()) return false;
   uint8_t d = 0;
-  for (size_t i = 0; i < n; i++) d |= (uint8_t)(v[i] ^ t[i]);
+  for (size_t i = 0; i < t.length(); i++) d |= (uint8_t)(v[i] ^ t[i]);
   return d == 0;
 }
 
-// Every request must carry the app header (or token). Normal browsers do not -> 403.
+// Only the MotorBoy app can call the API: it must send the app header.
+// No URL token and no alternate header. A browser cannot reach the API or the UI.
 static bool authorized() {
-  if (server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"))) return true;
-  if (server.hasHeader("X-MotorBoy-Token") && tokenEquals(server.header("X-MotorBoy-Token"))) return true;
-  if (server.hasArg("token") && tokenEquals(server.arg("token"))) return true;
-  return false;
+  return server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"));
 }
 
 static void deny() {
@@ -3682,11 +3975,50 @@ static void livePoll() {
 }
 
 // ------------------------------------------------------------------ setup / loop
+// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
+// with the per-device SSID and password.
 static void setupWifi() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(secrets::WIFI_SSID, secrets::WIFI_PASS, cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  if (prov::ready) {
+    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  } else {
+    WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
+  }
+}
+
+// ------------------------------------------------------------------ first-time setup (no token yet)
+static uint8_t setupFails = 0;  // wrong codes since boot; 5 wrong codes lock setup until restart
+
+static void apiSetupStatus() {
+  DynamicJsonDocument d(128);
+  d["provisioned"] = prov::ready;
+  d["setupPending"] = prov::setupPending();
+  sendJson(d);
+}
+
+static void apiSetup() {
+  if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
+  if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
+  if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
+  StaticJsonDocument<256> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  String code = in["code"].as<String>();
+  if (!prov::codeMatches(code)) {
+    setupFails++;
+    return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
+  }
+  prov::Secrets s = prov::generate();
+  if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
+  LittleFS.remove(prov::kSetupFile);
+  DynamicJsonDocument d(384);
+  d["ok"] = true;
+  d["ssid"] = s.ssid;
+  d["pass"] = s.pass;
+  d["token"] = s.token;
+  sendJson(d);
+  rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
 }
 
 void setup() {
@@ -3696,13 +4028,16 @@ void setup() {
     LittleFS.format();
     LittleFS.begin();
   }
+  prov::loadSecrets();
   liveData.load();
   setupWifi();
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
 
-  server.collectHeaders("X-MotorBoy-App", "X-MotorBoy-Token");
+  server.collectHeaders("X-MotorBoy-App");
+  server.on("/api/setup/status", HTTP_GET, apiSetupStatus);  // no token: needed before setup
+  server.on("/api/setup", HTTP_POST, apiSetup);
 
   route("/api/status", HTTP_GET, apiStatus);
   route("/api/live", HTTP_GET, apiLive);
@@ -3768,8 +4103,9 @@ button{font:inherit;color:inherit}
 /* top bar */
 .top{position:fixed;top:0;left:0;right:0;z-index:10;height:52px;display:flex;align-items:center;justify-content:space-between;
   padding:0 14px;background:rgba(9,12,16,.94);border-bottom:1px solid var(--line);backdrop-filter:blur(6px)}
-.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis;margin-right:10px}
-.pill{white-space:nowrap;flex-shrink:0}
+.top{gap:10px}
+.brand{font-weight:800;letter-spacing:.06em;font-size:12px;white-space:nowrap;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.pill{white-space:nowrap;flex:0 0 auto;max-width:55%;min-width:0;overflow:hidden}
 .brand b{color:var(--cy)}
 .pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--card);border-radius:999px;
   padding:6px 12px;font:600 11px var(--mono);letter-spacing:.08em;cursor:pointer}
@@ -3781,7 +4117,9 @@ button{font:inherit;color:inherit}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 
-@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px} }
+@media (max-width:400px){ .brand .sub{display:none} .brand{font-size:11px;letter-spacing:.02em} .pill{font-size:10px;padding:5px 9px;gap:6px} .top{padding:0 10px;gap:8px} }
+/* 320-360 px phones: keep brand + status pill on one row without overlapping */
+@media (max-width:360px){ .brand{font-size:10px;letter-spacing:0} .pill{font-size:9px;padding:4px 7px;gap:5px} .pill .dot{width:6px;height:6px} .top{padding:0 8px;gap:6px} }
 
 /* bottom tabs */
 .tabs{position:fixed;bottom:0;left:0;right:0;z-index:10;display:grid;grid-template-columns:repeat(4,1fr);
@@ -4022,7 +4360,7 @@ button{font:inherit;color:inherit}
 /* =====================================================================
  * ECU_ADAPTER — the ONLY module that talks to the firmware.
  * Transport: REST polling (the firmware has no WebSocket endpoint).
- * Every request carries X-MotorBoy-App; token comes from ?token=,
+ * Every request carries X-MotorBoy-App; token comes from
  * sessionStorage, or the Android bridge window.MotorBoyNative.token().
  *
  * To remap JSON keys: edit keyMap below (firmware key -> UI key).
@@ -4038,14 +4376,11 @@ const ECU_ADAPTER = (() => {
     set(v) { try { sessionStorage.setItem(TOKEN_KEY, v); } catch (e) {} },
   };
 
+  // No token in the URL (it would leak into history and bookmarks). The Android app supplies it
+  // through the bridge; the session copy is only for an app shell that stores it.
   function initToken() {
-    const q = new URLSearchParams(location.search).get('token');
-    if (q) {
-      store.set(q);
-      try { history.replaceState(null, '', location.pathname); } catch (e) {}
-    }
     const native = window.MotorBoyNative && typeof MotorBoyNative.token === 'function' ? MotorBoyNative.token() : '';
-    token = q || native || store.get();
+    token = native || store.get();
     return token;
   }
 
@@ -4648,7 +4983,7 @@ function init() {
 
   if (location.protocol === 'file:' || new URLSearchParams(location.search).get('demo') === '1') { startDemoMode(); }
   if (window.MotorBoyNative) { initNativeOta(); }
-  else if (!tok && !hasNative) log('ไม่พบ token ใน URL: ต้องเปิดจากอุปกรณ์ด้วยลิงก์ที่มี ?token=', 'w');
+  else if (!tok && !hasNative) log('ไม่พบ token: หน้านี้ใช้ได้เฉพาะในแอป MotorBoy', 'w');
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setView(t.dataset.v)));
   $('pill').addEventListener('click', () => { if (!S.connected) connectEcu(); });
@@ -4793,21 +5128,8 @@ android.useAndroidX=true
 kotlin.code.style=official
 android.nonTransitiveRClass=true
 
-# ---- MotorBoy secrets (generated by build_motorboy_ecu.py, must match the ESP8266 firmware) ----
-MB_SSID=@@SSID@@
-MB_PASS=@@PASS@@
-MB_TOKEN=@@TOKEN@@
 # Manifest JSON for internet OTA download (leave empty to disable). See README.
 MB_OTA_URL=@@OTA_URL@@
-''',
-    'ESP8266_Firmware/include/secrets.h': r'''// Generated by build_motorboy_ecu.py - unique per build. Keep private.
-#pragma once
-
-namespace secrets {
-constexpr char WIFI_SSID[] = "@@SSID@@";
-constexpr char WIFI_PASS[] = "@@PASS@@";
-constexpr char APP_TOKEN[] = "@@TOKEN@@";
-}  // namespace secrets
 ''',
 }
 
@@ -4823,43 +5145,23 @@ def rand_string(n, alphabet):
     return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
-def validate_ssid(v):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", v):
-        raise SystemExit("SSID must be 4-32 chars of A-Z a-z 0-9 _ -")
-    return v
-
-
-def validate_pass(v):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{8,63}", v):
-        raise SystemExit("Wi-Fi password must be 8-63 chars of A-Z a-z 0-9 _ -")
-    return v
-
-
-def validate_token(v):
-    if not re.fullmatch(r"[A-Za-z0-9]{16,64}", v):
-        raise SystemExit("Token must be 16-64 alphanumeric chars")
-    return v
-
-
-def load_or_create_secrets(pkg_dir, args):
+def load_or_create_build(pkg_dir, args):
+    """Per-build values. Only the one-time setup code and the OTA URL: no Wi-Fi secret or token."""
     info_path = os.path.join(pkg_dir, "BUILD_INFO.json")
     saved = {}
     if os.path.isfile(info_path) and not args.new_secrets:
         try:
             with open(info_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            log("re-using secrets from existing BUILD_INFO.json")
+            log("re-using setup code from existing BUILD_INFO.json")
         except (OSError, ValueError):
             saved = {}
-    alnum = string.ascii_letters + string.digits
-    ssid = args.ssid or saved.get("SSID") or ("MB-" + rand_string(8, string.ascii_uppercase + string.digits))
-    pw = args.password or saved.get("PASS") or rand_string(20, alnum)
-    token = args.token or saved.get("TOKEN") or rand_string(32, alnum)
+    code = saved.get("SETUP_CODE") or ("%s-%s" % (rand_string(4, SETUP_ALPHABET), rand_string(4, SETUP_ALPHABET)))
+    if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", code):
+        raise SystemExit("saved SETUP_CODE is malformed; re-run with --new-secrets")
     ota = args.ota_url if args.ota_url is not None else saved.get("OTA_URL", "")
     return {
-        "SSID": validate_ssid(ssid),
-        "PASS": validate_pass(pw),
-        "TOKEN": validate_token(token),
+        "SETUP_CODE": code,
         "OTA_URL": ota.strip(),
         "VERSION": VERSION,
     }
@@ -4882,6 +5184,13 @@ def write_tree(pkg_dir, ctx):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(render(content, ctx))
         written.append(rel)
+    # one-time setup file for LittleFS (per box; deleted by the firmware after setup)
+    setup_rel = "ESP8266_Firmware/data/setup.json"
+    path = os.path.join(pkg_dir, *setup_rel.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"code": ctx["SETUP_CODE"]}, f)
+    written.append(setup_rel)
     return written
 
 
@@ -4891,11 +5200,10 @@ def write_build_info(pkg_dir, ctx):
     txt = (
         "MotorBoy ECU Ecosystem V%(VERSION)s  (generated %(when)s)\n"
         "----------------------------------------------------------\n"
-        "Hidden SSID : %(SSID)s\n"
-        "Wi-Fi pass  : %(PASS)s\n"
-        "App token   : %(TOKEN)s   (header X-MotorBoy-App)\n"
+        "SETUP CODE  : %(SETUP_CODE)s   (print on the box; one-time, used by the app on first run)\n"
         "OTA manifest: %(OTA)s\n\n"
-        "KEEP THIS FILE PRIVATE. Firmware and APK built from this folder share these values.\n"
+        "Wi-Fi name, password and app token are created by the ECU itself at setup.\n"
+        "KEEP THIS FILE PRIVATE: anyone with the setup code can claim the box before its owner.\n"
     ) % dict(ctx, when=datetime.now().strftime("%Y-%m-%d %H:%M"), OTA=ctx["OTA_URL"] or "(disabled)")
     with open(os.path.join(pkg_dir, "BUILD_INFO.txt"), "w", encoding="utf-8") as f:
         f.write(txt)
@@ -4904,9 +5212,11 @@ def write_build_info(pkg_dir, ctx):
 def self_check(pkg_dir):
     """Static sanity checks on the generated tree."""
     problems = []
-    for rel in FILES:
+    for rel in list(FILES) + ["ESP8266_Firmware/data/setup.json"]:
         if not os.path.isfile(os.path.join(pkg_dir, *rel.split("/"))):
             problems.append("missing " + rel)
+    if os.path.exists(os.path.join(pkg_dir, "ESP8266_Firmware", "include", "secrets.h")):
+        problems.append("secrets.h must not be generated any more")
     node = shutil.which("node")
     if node:
         # the web UI is one self-contained page: check its inline <script>
@@ -5021,11 +5331,8 @@ def upload_all(pkg_dir, port):
 def main():
     ap = argparse.ArgumentParser(description="MotorBoy ECU Ecosystem V%s builder" % VERSION)
     ap.add_argument("--out", default="motorboy_out", help="output directory (default: motorboy_out)")
-    ap.add_argument("--ssid", help="hidden SSID (default: random MB-XXXXXXXX)")
-    ap.add_argument("--password", help="Wi-Fi password, 8-63 chars (default: random)")
-    ap.add_argument("--token", help="app token for X-MotorBoy-App (default: random 32 chars)")
     ap.add_argument("--ota-url", default=None, help="manifest.json URL for internet OTA download (default: disabled)")
-    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json and generate fresh secrets")
+    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json and generate a new setup code")
     ap.add_argument("--no-zip", action="store_true", help="do not create the .zip")
     ap.add_argument("--build", action="store_true", help="build firmware, LittleFS image and APK")
     ap.add_argument("--upload", action="store_true", help="upload firmware + LittleFS to the ESP8266 via USB")
@@ -5036,7 +5343,7 @@ def main():
     pkg_dir = os.path.join(out_dir, PACKAGE)
     os.makedirs(pkg_dir, exist_ok=True)
 
-    ctx = load_or_create_secrets(pkg_dir, args)
+    ctx = load_or_create_build(pkg_dir, args)
     # keep stale generated files out of the way (only files we own)
     for rel in FILES:
         p = os.path.join(pkg_dir, *rel.split("/"))
@@ -5058,7 +5365,7 @@ def main():
     if args.upload:
         upload_all(pkg_dir, args.port)
 
-    log("SSID=%s  (hidden)   see BUILD_INFO.txt for password/token" % ctx["SSID"])
+    log("SETUP CODE for the box: %s   (also in BUILD_INFO.txt)" % ctx["SETUP_CODE"])
     log("done.")
 
 

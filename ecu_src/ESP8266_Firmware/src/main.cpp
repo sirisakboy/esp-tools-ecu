@@ -12,6 +12,7 @@
 #include "checksum.h"
 #include "livemap.h"
 #include "ecu_flash.h"
+#include "provision.h"
 
 extern "C" uint32_t _FS_start;
 extern "C" uint32_t _FS_end;
@@ -41,21 +42,20 @@ static String otaErr;
 static bool otaFs = false;
 
 // ------------------------------------------------------------------ security
+// The token exists only in the EEPROM record. Before setup there is no token, so nothing matches.
 static bool tokenEquals(const String& v) {
-  const char* t = secrets::APP_TOKEN;
-  size_t n = strlen(t);
-  if (v.length() != n) return false;
+  if (!prov::ready) return false;
+  const String& t = prov::cur.token;
+  if (v.length() != t.length()) return false;
   uint8_t d = 0;
-  for (size_t i = 0; i < n; i++) d |= (uint8_t)(v[i] ^ t[i]);
+  for (size_t i = 0; i < t.length(); i++) d |= (uint8_t)(v[i] ^ t[i]);
   return d == 0;
 }
 
-// Every request must carry the app header (or token). Normal browsers do not -> 403.
+// Only the MotorBoy app can call the API: it must send the app header.
+// No URL token and no alternate header. A browser cannot reach the API or the UI.
 static bool authorized() {
-  if (server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"))) return true;
-  if (server.hasHeader("X-MotorBoy-Token") && tokenEquals(server.header("X-MotorBoy-Token"))) return true;
-  if (server.hasArg("token") && tokenEquals(server.arg("token"))) return true;
-  return false;
+  return server.hasHeader("X-MotorBoy-App") && tokenEquals(server.header("X-MotorBoy-App"));
 }
 
 static void deny() {
@@ -448,11 +448,50 @@ static void livePoll() {
 }
 
 // ------------------------------------------------------------------ setup / loop
+// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
+// with the per-device SSID and password.
 static void setupWifi() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  WiFi.softAP(secrets::WIFI_SSID, secrets::WIFI_PASS, cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  if (prov::ready) {
+    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  } else {
+    WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
+  }
+}
+
+// ------------------------------------------------------------------ first-time setup (no token yet)
+static uint8_t setupFails = 0;  // wrong codes since boot; 5 wrong codes lock setup until restart
+
+static void apiSetupStatus() {
+  DynamicJsonDocument d(128);
+  d["provisioned"] = prov::ready;
+  d["setupPending"] = prov::setupPending();
+  sendJson(d);
+}
+
+static void apiSetup() {
+  if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
+  if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
+  if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
+  StaticJsonDocument<256> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  String code = in["code"].as<String>();
+  if (!prov::codeMatches(code)) {
+    setupFails++;
+    return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
+  }
+  prov::Secrets s = prov::generate();
+  if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
+  LittleFS.remove(prov::kSetupFile);
+  DynamicJsonDocument d(384);
+  d["ok"] = true;
+  d["ssid"] = s.ssid;
+  d["pass"] = s.pass;
+  d["token"] = s.token;
+  sendJson(d);
+  rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
 }
 
 void setup() {
@@ -462,13 +501,16 @@ void setup() {
     LittleFS.format();
     LittleFS.begin();
   }
+  prov::loadSecrets();
   liveData.load();
   setupWifi();
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
 
-  server.collectHeaders("X-MotorBoy-App", "X-MotorBoy-Token");
+  server.collectHeaders("X-MotorBoy-App");
+  server.on("/api/setup/status", HTTP_GET, apiSetupStatus);  // no token: needed before setup
+  server.on("/api/setup", HTTP_POST, apiSetup);
 
   route("/api/status", HTTP_GET, apiStatus);
   route("/api/live", HTTP_GET, apiLive);

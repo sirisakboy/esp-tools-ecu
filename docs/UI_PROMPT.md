@@ -10,7 +10,7 @@
 |---|---|---|---|
 | การสื่อสาร | WebSocket `ws://<host>/ws` | **REST polling** (`fetch`) | เฟิร์มแวร์ไม่มี `/ws`; มี `/api/status`, `/api/live?since=`, ฯลฯ |
 | อัปโหลด | `POST /upload` | **`POST /api/upload`** field `file` | ตาม `main.cpp` และ `app.js` |
-| การยืนยันตัวตน | (ไม่ระบุ) | header `X-MotorBoy-App: <token>` หรือ `?token=` | ทุก request รวมไฟล์ static ต้องมี token; Android ส่ง token ผ่าน `window.MotorBoyNative.token()` |
+| การยืนยันตัวตน | (ไม่ระบุ) | header `X-MotorBoy-App: <token>` เท่านั้น (ไม่มี `?token=`) | ทุก request รวมไฟล์ static ต้องมี token; Android ส่ง token ผ่าน `window.MotorBoyNative.token()` |
 | Speed / Gear / IAT / MAP | แสดงใน UI | แสดง **N/A** จนกว่าจะมี driver | เฟิร์มแวร์ decode เฉพาะ `rpm, tps, bat, ect, o2, ign, inj` (`livemap.h`) |
 | แบตเตอรี่ SAFE | ≥ 12.2 V | **คงไว้ที่ 12.2 V สำหรับ UI** | UI เข้มกว่าเฟิร์มแวร์ (เฟิร์มแวร์บล็อกที่ ≤ 11.5 V) ไม่ลดความปลอดภัย |
 | ขนาดไฟล์ .bin | 32/48/64/128/256/384 KB | **32/48/64/96/128/192/256/384 KB** | `checksum.h` `sizeSupported()` รองรับ 8 ขนาด prompt ขาด 96 และ 192 |
@@ -69,7 +69,7 @@
 - `DEMO` ทำหน้าที่เป็น backend จำลองที่มี method ชุดเดียวกัน จึงไม่ต้องแก้ UI
 - `startDemoMode()` เปิดอัตโนมัติเมื่อ `file://` หรือ network ล้มเหลว 3 ครั้งติดต่อกัน ป้าย pill แสดง `DEMO`
 - ดาวน์โหลดไฟล์: ถ้ามี `window.MotorBoyNative` ใช้ `download(path, name)`; ไม่งั้นใช้ `fetch` + `Blob`
-- token: อ่านจาก `?token=` แล้วเก็บใน `sessionStorage` และลบออกจาก URL ด้วย `history.replaceState`
+- token: อ่านจาก `window.MotorBoyNative.token()` (แอป) หรือ `sessionStorage` — ไม่รับจาก URL
 
 ## 4. ข้อกำหนดด้านความปลอดภัย (UI)
 
