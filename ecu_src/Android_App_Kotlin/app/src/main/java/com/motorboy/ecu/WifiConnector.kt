@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
@@ -79,6 +80,7 @@ class WifiConnector(
     }
 
     private fun bound(n: Network) {
+        if (Ecu.network == n) return  // already bound: avoid a second CONNECTED (second setup request)
         timeout?.let { main.removeCallbacks(it) }
         cm.bindProcessToNetwork(n)
         Ecu.network = n
@@ -133,9 +135,8 @@ class WifiConnector(
             override fun onReceive(c: Context, intent: Intent) {
                 val info = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
                 if (info == null) return
-                if (info.isConnected) {
-                    if (wifi.connectionInfo?.ssid == quoted) tryBind(0)
-                } else if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
+                // Binding is handled by holdLegacyNetwork(); this only reports a drop.
+                if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
                     Ecu.network = null
                     post(State.LOST, ssid)
                 }
@@ -168,19 +169,44 @@ class WifiConnector(
         wifi.disconnect()
         wifi.enableNetwork(id, true)
         wifi.reconnect()
-        // Already attached? (receiver only fires on changes)
-        if (wifi.connectionInfo?.ssid == quoted) tryBind(0)
+        holdLegacyNetwork()
     }
 
-    @Suppress("DEPRECATION")
-    private fun tryBind(attempt: Int) {
-        val n = cm.allNetworks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    /**
+     * Legacy (Android 8.x): keep the Wi-Fi network alive with a NetworkRequest (without this,
+     * ConnectivityService tears down a Wi-Fi with no internet and the socket bind fails with
+     * ENONET). Bind only when the network carries the ECU subnet (192.168.4.0/24). Matching on
+     * the SSID or taking "any Wi-Fi" can pick the phone's home network instead.
+     */
+    private fun holdLegacyNetwork() {
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                if (isEcuLink(lp)) main.post { bound(network) }
+            }
+
+            override fun onUnavailable() {
+                post(State.FAILED, "ไม่พบเครือข่ายกล่อง 192.168.4.x")
+            }
+
+            override fun onLost(network: Network) {
+                if (Ecu.network == network) {
+                    Ecu.network = null
+                    runCatching { cm.bindProcessToNetwork(null) }
+                    post(State.LOST, ssid)
+                }
+            }
         }
-        if (n != null) {
-            bound(n)
-        } else if (attempt < 8) {
-            main.postDelayed({ tryBind(attempt + 1) }, 400)
-        }
+        specCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        specCallback = cb
+        cm.requestNetwork(request, cb, 30_000)
+    }
+
+    private fun isEcuLink(lp: LinkProperties): Boolean = lp.linkAddresses.any { la ->
+        val a = la.address
+        a is java.net.Inet4Address && a.hostAddress?.startsWith("192.168.4.") == true
     }
 }
