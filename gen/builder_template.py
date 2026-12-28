@@ -78,10 +78,13 @@ def load_or_create_build(pkg_dir, args):
     code = saved.get("SETUP_CODE") or ("%s-%s" % (rand_string(4, SETUP_ALPHABET), rand_string(4, SETUP_ALPHABET)))
     if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", code):
         raise SystemExit("saved SETUP_CODE is malformed; re-run with --new-secrets")
-    ota = args.ota_url if args.ota_url is not None else saved.get("OTA_URL", "")
+    ota = (args.ota_url if args.ota_url is not None else saved.get("OTA_URL", "")).strip()
+    # the value is written into gradle.properties and Kotlin source: no quotes, spaces or backslashes
+    if not re.fullmatch(r"|https://[^\s\"'\\]+", ota):
+        raise SystemExit("--ota-url must be an https:// URL without spaces, quotes or backslashes")
     return {
         "SETUP_CODE": code,
-        "OTA_URL": ota.strip(),
+        "OTA_URL": ota,
         "VERSION": VERSION,
     }
 
@@ -218,8 +221,10 @@ def build_all(pkg_dir):
         log("PlatformIO not found: install with `pip install platformio` to build the firmware")
         ok = False
     app_dir = os.path.join(pkg_dir, "Android_App_Kotlin")
+    # the package does not carry gradle-wrapper.jar (binary), so the wrapper is only usable when it exists
     gw = os.path.join(app_dir, "gradlew.bat" if os.name == "nt" else "gradlew")
-    gradle = gw if os.path.isfile(gw) else shutil.which("gradle")
+    jar = os.path.join(app_dir, "gradle", "wrapper", "gradle-wrapper.jar")
+    gradle = gw if (os.path.isfile(gw) and os.path.isfile(jar)) else shutil.which("gradle")
     if gradle:
         if run([gradle, "assembleRelease", "--no-daemon"], app_dir):
             apk = os.path.join(app_dir, "app", "build", "outputs", "apk", "release", "app-release.apk")

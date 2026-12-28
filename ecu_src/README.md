@@ -50,7 +50,8 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
   Checksum อัตโนมัติ (SUM16 / SUM32 complement — เลือกจากไฟล์ `/backup_orig.bin` ถ้ามี)
 * ก่อนแฟลชครั้งแรกระบบสำรองไฟล์เดิมไว้ที่ `/backup_orig.bin` อัตโนมัติ
 * Recovery Mode: เขียน `/backup_orig.bin` กลับด้วยบล็อก 64 ไบต์ มี gap ระหว่างไบต์ 2 ms และ retry 6 ครั้ง
-* บล็อกแฟลชเมื่อแบตรถ ≤ 11.5 V หรือไม่มีข้อมูลสดจาก ECU
+* เฟิร์มแวร์บล็อกแฟลชเมื่อแบตรถ ≤ 11.5 V หรือไม่มีข้อมูลสดจาก ECU
+* หน้าเว็บ (UI) ล็อกปุ่มเขียนเมื่อแบต < 12.2 V (เข้มกว่าเฟิร์มแวร์โดยเจตนา)
 * OTA: `POST /update` แบบ multipart — ฟิลด์ `firmware` = สเก็ตช์, ฟิลด์ `filesystem` = ภาพ LittleFS
 
 ### โปรโตคอลที่ต้องยืนยันกับ ECU รุ่นของคุณ
@@ -59,6 +60,20 @@ pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 (`0x7B` session, `0x7C` read block, `0x7D` write block) เป็น **MotorBoy block protocol** ที่ต้องตรงกับ
 Kernel/Bootloader ที่รันอยู่บน ECU เป้าหมาย และ offset/สเกลของข้อมูลสด (`include/livemap.h`) เป็นค่าเริ่มต้น
 ควรเทียบกับ ECU จริงบนโต๊ะทดสอบก่อนใช้งานกับรถลูกค้า ทุกค่าเปลี่ยนได้ที่ไฟล์ config เดียว
+
+### โหมด demo (`nodemcuv2_demo`)
+
+- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, รหัสตั้งค่า `DEMO2026` (ไม่ใช้ `setup.json`)
+- Flash / DTC / Dump ตอบ `501` พร้อมข้อความว่าเป็นโหมดจำลอง
+- `pio run -e nodemcuv2_demo -t upload` แล้ว `-t uploadfs`
+- เวอร์ชันใช้สำหรับ OTA ทดสอบ: แก้ `MOTORBOY_VERSION` ทุกครั้งที่เปลี่ยน firmware (สคริปต์ `tools/publish_demo.py` จะไม่ publish ถ้าไบนารีเปลี่ยนแต่เวอร์ชันเดิม)
+- CI job `demo-firmware` build แล้ว commit ไปที่ `firmware/demo/`
+
+### OTA
+
+- แอปอ่าน `MB_OTA_URL` (ใน `gradle.properties`) → `manifest.json` → ดาวน์โหลดไฟล์และตรวจ SHA-256
+- แอปข้ามการดาวน์โหลดถ้า `version` ไม่เปลี่ยน
+- ยังไม่มี signature และ variant guard (ดู `CODE_REVIEW.md` N1, N3)
 
 ## 3) Android App
 
@@ -76,19 +91,12 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`
   เมื่อเชื่อมกล่อง (ออฟไลน์) — ตั้งค่า `MB_OTA_URL` ใน `gradle.properties`
 
-## 4) UI 3 ชั้น (MotorBoy Central V4.1 Balanced)
+## 4) เว็บ UI (ui_v2)
 
-| ชั้น | ไฟล์ | เนื้อหา |
-|---|---|---|
-| L1 CORE | `data/central.css` | โทเคนสี, สเกลตัวอักษร 40/30/16, กริด 8px, โมชัน 280ms |
-| L2 ADAPTER | `data/adapter.js` | `MOTORBOY.PROJECT.GARAGE`, One Face Rule, Universal Guard, Cue dots, Beacon, Haptics, Heartbeat |
-| L3 SKIN | `data/skin-garage.css` | สีเสริม `#FF8C00` / `#8E9BAE` และคอมโพเนนต์งานช่าง |
-
-จุดสัญญาณ 7px (ขอบบน): เวลา (ส้มกะพริบหลัง 23:00) · แบตรถ (ฟ้า >12.1V / ส้ม / แดง ≤11.5V) ·
-แบตมือถือ (ฟ้า >35% / ส้ม / แดง ≤15%) · การเชื่อมต่อ (กะพริบ→นิ่งฟ้า)
-
-ลูกเล่นวิศวกรรม: **K-Line Heartbeat** — เส้นชีพจรวาดจากเวลาตอบกลับจริงของ ECU (เงียบ = เส้นนิ่ง,
-ตอบไว = เต้นสม่ำเสมอสูง, ตอบช้า = เตี้ยสีม่วง) และ **Tactile Progress** — แรงสั่น/จังหวะแสงเปลี่ยนที่ 25/50/75/100%
+- ต้นฉบับ: `ui_v2/index.html` — ไฟล์เดียว ไม่มี dependency ภายนอก ทำงานออฟไลน์
+- `data/index.html` คือสำเนาที่อยู่ในภาพ LittleFS (CI ตรวจว่าเหมือนกันทุกไบต์ด้วย `cmp`)
+- แท็บ: TELEMETRY (ค่าสด), HEALTH (สแกนเซ็นเซอร์ 10 วินาที), DTC, FLASHER (สำรอง/เขียน/Recovery)
+- รายละเอียดการใช้งานดูที่ `docs/USER_MANUAL.md`
 
 ## ข้อควรระวัง
 
