@@ -1694,6 +1694,8 @@ button{font:inherit;color:inherit}
       <div class="desc" id="stage">พร้อม</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled>WRITE ECU FLASH</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
+      <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
+      <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
     </div>
 
@@ -1964,6 +1966,8 @@ function updateSafety() {
   $('btn-write').disabled = !ready;
   $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
   $('btn-read').disabled = !S.connected;
+  $('btn-recovery').disabled = !(S.connected && !jobRunning());
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
   $('btn-clear').disabled = !(S.connected && S.dtcRead);
   const fi2 = S.fileInfo;
   $('btn-ck').disabled = !S.fileLoaded || jobRunning();
@@ -2402,6 +2406,17 @@ function init() {
       await act('READ', () => S.backend.startDump());
       S.wantDump = true;
       log('เริ่มดูดไฟล์ ECU', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-save-upload').addEventListener('click', async () => {
+    try { await downloadFile('upload'); } catch (e) { log('บันทึกไฟล์ล้มเหลว: ' + e.message, 'e'); }
+  });
+  $('btn-recovery').addEventListener('click', async () => {
+    if (!confirm('เริ่มกู้ชีพกล่อง (Safe-Speed)? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน')) return;
+    try {
+      await act('RECOVERY', () => S.backend.startFlash(true));
+      log('เริ่มกู้ชีพกล่อง (Safe-Speed)', 'w');
       pollStatus();
     } catch (e) {}
   });
@@ -3982,6 +3997,8 @@ button{font:inherit;color:inherit}
       <div class="desc" id="stage">พร้อม</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled>WRITE ECU FLASH</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
+      <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
+      <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
     </div>
 
@@ -4252,6 +4269,8 @@ function updateSafety() {
   $('btn-write').disabled = !ready;
   $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
   $('btn-read').disabled = !S.connected;
+  $('btn-recovery').disabled = !(S.connected && !jobRunning());
+  $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
   $('btn-clear').disabled = !(S.connected && S.dtcRead);
   const fi2 = S.fileInfo;
   $('btn-ck').disabled = !S.fileLoaded || jobRunning();
@@ -4690,6 +4709,17 @@ function init() {
       await act('READ', () => S.backend.startDump());
       S.wantDump = true;
       log('เริ่มดูดไฟล์ ECU', 'w');
+      pollStatus();
+    } catch (e) {}
+  });
+  $('btn-save-upload').addEventListener('click', async () => {
+    try { await downloadFile('upload'); } catch (e) { log('บันทึกไฟล์ล้มเหลว: ' + e.message, 'e'); }
+  });
+  $('btn-recovery').addEventListener('click', async () => {
+    if (!confirm('เริ่มกู้ชีพกล่อง (Safe-Speed)? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน')) return;
+    try {
+      await act('RECOVERY', () => S.backend.startFlash(true));
+      log('เริ่มกู้ชีพกล่อง (Safe-Speed)', 'w');
       pollStatus();
     } catch (e) {}
   });

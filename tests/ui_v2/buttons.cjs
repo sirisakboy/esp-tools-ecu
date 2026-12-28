@@ -90,6 +90,8 @@ const check = (name, cond) => { if (!cond) fails++; console.log((cond ? 'PASS ' 
   check('FIX -> badge FIXED', q('ck-badge').textContent === 'FIXED');
   check('FIX disabled after fixing', q('btn-fix').disabled === true);
   check('WRITE enabled after FIX', q('btn-write').disabled === false);
+  check('RECOVERY button enabled when connected and idle', q('btn-recovery').disabled === false);
+  check('SAVE UPLOADED FILE enabled once a file is loaded', q('btn-save-upload').disabled === false);
   pick(new w.File([new Uint8Array(32 * 1024).fill(0x11)], 'stage1.bin')); await sleep(800);
 
   pick(new w.File([new Uint8Array(40 * 1024)], 'bad.bin')); await sleep(600);
