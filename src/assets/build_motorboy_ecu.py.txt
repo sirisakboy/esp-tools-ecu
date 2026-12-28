@@ -1281,6 +1281,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
@@ -1322,7 +1323,6 @@ class WifiConnector(
     private var receiver: BroadcastReceiver? = null
     private var timeout: Runnable? = null
     private var listener: Listener? = null
-    private var binding = false
 
     fun connect(l: Listener) {
         disconnect()
@@ -1334,7 +1334,6 @@ class WifiConnector(
     fun disconnect() {
         timeout?.let { main.removeCallbacks(it) }
         timeout = null
-        binding = false
         specCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         specCallback = null
         receiver?.let { runCatching { ctx.unregisterReceiver(it) } }
@@ -1412,9 +1411,8 @@ class WifiConnector(
             override fun onReceive(c: Context, intent: Intent) {
                 val info = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
                 if (info == null) return
-                // Android 8.x returns "<unknown ssid>" when location is off, so do not match on the SSID here.
-                if (info.isConnected) tryBind(0)
-                else if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
+                // Binding is handled by holdLegacyNetwork(); this only reports a drop.
+                if (info.state == NetworkInfo.State.DISCONNECTED && Ecu.network != null) {
                     Ecu.network = null
                     post(State.LOST, ssid)
                 }
@@ -1447,38 +1445,45 @@ class WifiConnector(
         wifi.disconnect()
         wifi.enableNetwork(id, true)
         wifi.reconnect()
-        // Already attached? (the receiver only fires on changes)
-        tryBind(0)
+        holdLegacyNetwork()
     }
 
     /**
-     * Legacy (Android 8.x): bind to the Wi-Fi network that actually carries the ECU subnet
-     * (192.168.4.0/24). Matching on the SSID or taking "any Wi-Fi" can pick the phone's home
-     * network instead, and the SSID is unreadable without location. Polls for up to 20 s.
+     * Legacy (Android 8.x): keep the Wi-Fi network alive with a NetworkRequest (without this,
+     * ConnectivityService tears down a Wi-Fi with no internet and the socket bind fails with
+     * ENONET). Bind only when the network carries the ECU subnet (192.168.4.0/24). Matching on
+     * the SSID or taking "any Wi-Fi" can pick the phone's home network instead.
      */
-    private fun tryBind(attempt: Int) {
-        if (attempt == 0) {
-            if (binding) return
-            binding = true
+    private fun holdLegacyNetwork() {
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                if (isEcuLink(lp)) main.post { bound(network) }
+            }
+
+            override fun onUnavailable() {
+                post(State.FAILED, "ไม่พบเครือข่ายกล่อง 192.168.4.x")
+            }
+
+            override fun onLost(network: Network) {
+                if (Ecu.network == network) {
+                    Ecu.network = null
+                    runCatching { cm.bindProcessToNetwork(null) }
+                    post(State.LOST, ssid)
+                }
+            }
         }
-        val n = findEcuNetwork()
-        if (n != null) {
-            binding = false
-            bound(n)
-        } else if (attempt < 40) {
-            main.postDelayed({ tryBind(attempt + 1) }, 500)
-        } else {
-            binding = false
-            post(State.FAILED, "ไม่พบเครือข่ายกล่อง 192.168.4.x")
-        }
+        specCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        specCallback = cb
+        cm.requestNetwork(request, cb, 30_000)
     }
 
-    private fun findEcuNetwork(): Network? = cm.allNetworks.firstOrNull { n ->
-        cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
-            cm.getLinkProperties(n)?.linkAddresses?.any { la ->
-                val a = la.address
-                a is java.net.Inet4Address && a.hostAddress?.startsWith("192.168.4.") == true
-            } == true
+    private fun isEcuLink(lp: LinkProperties): Boolean = lp.linkAddresses.any { la ->
+        val a = la.address
+        a is java.net.Inet4Address && a.hostAddress?.startsWith("192.168.4.") == true
     }
 }
 ''',
