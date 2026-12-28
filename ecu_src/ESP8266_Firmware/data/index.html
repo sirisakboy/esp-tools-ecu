@@ -263,7 +263,7 @@ button{font:inherit;color:inherit}
       <div class="row"><div class="lbl">PROGRESS</div><div class="mono" id="pct">0%</div></div>
       <div class="stripe"><i id="pbar"></i></div>
       <div class="desc" id="stage">พร้อม</div>
-      <button class="btn btn-cy" id="btn-write" type="button" disabled>WRITE ECU FLASH</button>
+      <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
@@ -356,6 +356,8 @@ const ECU_ADAPTER = (() => {
  * DEMO — offline simulator with the same method shapes as ECU_ADAPTER.
  * Used on file:// or after repeated link failures. Values are fake.
  * ===================================================================== */
+// ล็อกปุ่มเขียน ECU จนกว่าจะทดสอบบนโต๊ะกับกล่องจริงผ่าน (README: การเขียน ECU จริงยังไม่ได้ยืนยันบนฮาร์ดแวร์)
+const WRITE_LOCKED = true;
 const DEMO = (() => {
   const t0 = Date.now();
   let connected = false, liveOn = false, file = null, checked = null;
@@ -531,7 +533,7 @@ function updateSafety() {
   $('safe-v').innerHTML = (v == null ? '--' : v.toFixed(1)) + '<small>V</small>';
   const fi = S.fileInfo;
   const ready = !!(fi && fi.sizeOk && fi.valid && S.connected && safe && !jobRunning());
-  $('btn-write').disabled = !ready;
+  $('btn-write').disabled = !ready || WRITE_LOCKED;
   $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
   $('btn-read').disabled = !S.connected;
   $('btn-recovery').disabled = !(S.connected && !jobRunning());
@@ -962,6 +964,7 @@ function init() {
   drop.addEventListener('drop', (e) => pick(e.dataTransfer.files[0]));
 
   $('btn-write').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('การเขียน ECU ถูกล็อกไว้ (ยังไม่ทดสอบบนโต๊ะ)', 'w'); return; }
     if (!confirm('ห้ามปิดสวิตช์กุญแจระหว่างแฟลช! ยืนยันเขียนไฟล์ลง ECU?')) return;
     try {
       await act('WRITE', () => S.backend.startFlash(false));

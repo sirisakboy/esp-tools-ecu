@@ -25,7 +25,7 @@ datasheet อ้างอิง: ST L9637 (SO8), Doc ID 1765 Rev 8 — https://w
 | 5 | GND | GND | GND | ✅ |
 | 6 | K (I/O สาย K-line) | K-line ผ่าน R2 510 Ω 1 W ไป VS, C1 100 nF ไป GND ที่ VS | K-LINE (DLC) | ✅ |
 | 7 | VS (แรงดันรถ) | +12 V หลังฟิวส์ F1 1A และ TVS D1 SMBJ18A | +12V | ✅ datasheet รับ 4.5–36 V (40 V เฉพาะ transient 400 ms) ทนย้อนขั้วถึง −24 V |
-| 8 | **LI** (input comparator L) | ต้องดู reference design | **CEN (Enable)** | ❌ ป้ายผิด L9637D ไม่มีขา CEN |
+| 8 | **LI** (input comparator L) | ปล่อยลอย (ตามผังล่าสุด) | **CEN (Enable)** | ✅ ป้ายต้องเป็น LI (L9637D ไม่มีขา CEN) ปล่อยลอยได้ตาม datasheet (LO ทำงานสถานะ ON ที่กำหนด) |
 
 ## 3. จุดที่ต้องแก้
 
