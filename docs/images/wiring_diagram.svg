@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 580" width="1080" height="580" font-family="Arial, Helvetica, sans-serif" font-size="16">
-  <rect width="1080" height="580" fill="#fff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 610" width="1080" height="610" font-family="Arial, Helvetica, sans-serif" font-size="16">
+  <rect width="1080" height="610" fill="#fff"/>
 
   <!-- ===== Protection block: +12V in -> F1 -> node -> TVS (must be AFTER the fuse) ===== -->
   <g stroke="#000" stroke-width="2.5" fill="none">
@@ -49,7 +49,9 @@
       <line x1="260" y1="170" x2="520" y2="170"/>
       <line x1="260" y1="350" x2="350" y2="350"/>
       <line x1="410" y1="350" x2="520" y2="350"/>
-      <line x1="720" y1="350" x2="820" y2="350"/>
+      <line x1="720" y1="350" x2="744" y2="350"/>
+      <path d="M744 350 A6 6 0 0 1 756 350"/>
+      <line x1="756" y1="350" x2="820" y2="350"/>
       <line x1="820" y1="40" x2="820" y2="90"/>
       <line x1="820" y1="140" x2="820" y2="350"/>
       <line x1="860" y1="350" x2="820" y2="350"/>
@@ -57,17 +59,38 @@
       <line x1="790" y1="290" x2="790" y2="40"/>
       <line x1="260" y1="400" x2="300" y2="400"/>
       <line x1="300" y1="400" x2="300" y2="500"/>
-      <line x1="720" y1="470" x2="760" y2="470"/>
-      <line x1="760" y1="470" x2="760" y2="500"/>
+      <line x1="720" y1="470" x2="740" y2="470"/>
+      <line x1="740" y1="470" x2="740" y2="500"/>
       <line x1="920" y1="400" x2="920" y2="500"/>
       <line x1="60" y1="500" x2="980" y2="500"/>
+    </g>
+    <!-- R3 4.7k pull-down on TX node (boot-safe, see HARDWARE_PINS 4) -->
+    <g stroke="#000" stroke-width="2.5" fill="none">
+      <line x1="320" y1="350" x2="320" y2="410"/>
+      <rect x="310" y="410" width="20" height="24" fill="#fff"/>
+      <line x1="320" y1="434" x2="320" y2="500"/>
+      <!-- C1 100 nF: VS filter to GND -->
+      <line x1="750" y1="290" x2="750" y2="385"/>
+      <line x1="736" y1="385" x2="764" y2="385"/>
+      <line x1="736" y1="395" x2="764" y2="395"/>
+      <line x1="750" y1="395" x2="750" y2="500"/>
+    </g>
+    <g fill="#000">
+      <circle cx="320" cy="350" r="5"/>
+      <circle cx="320" cy="500" r="5"/>
+      <circle cx="750" cy="290" r="5"/>
+      <circle cx="750" cy="500" r="5"/>
+    </g>
+    <g>
+      <text x="338" y="428" font-size="13">R3 4.7k (pull-down D8)</text>
+      <text x="772" y="394" font-size="13">C1 100 nF</text>
     </g>
     <g fill="#000">
       <circle cx="380" cy="290" r="5"/>
       <circle cx="820" cy="350" r="5"/>
       <circle cx="300" cy="400" r="5"/>
       <circle cx="300" cy="500" r="5"/>
-      <circle cx="760" cy="500" r="5"/>
+      <circle cx="740" cy="500" r="5"/>
       <circle cx="920" cy="500" r="5"/>
       <circle cx="790" cy="40" r="5"/>
       <circle cx="820" cy="40" r="5"/>
@@ -92,7 +115,7 @@
       <text x="710" y="476" text-anchor="end" font-size="14">5 GND</text>
       <text x="380" y="98" text-anchor="middle">Buck 12V→3.3V</text>
       <text x="380" y="118" text-anchor="middle" font-size="13">(input rated 35-40 V)</text>
-      <text x="890" y="103" text-anchor="middle" font-size="14" font-weight="bold">510 Ω</text>
+      <text x="890" y="103" text-anchor="middle" font-size="14" font-weight="bold">R2 510 Ω 1 W</text>
       <text x="380" y="356" text-anchor="middle" font-size="14">1 kΩ</text>
       <text x="920" y="326" text-anchor="middle" font-weight="bold">DLC</text>
       <text x="920" y="346" text-anchor="middle" font-size="14">K-line (pin 7)</text>
@@ -101,5 +124,6 @@
     </g>
   </g>
 
-  <text x="20" y="566" font-size="13" fill="#444">หมายเหตุ: ไม่มีจุดต่อ = ไม่เชื่อมกัน | F1 = 1A slow-blow | D1 = SMBJ18A (unidirectional, standoff 18 V, clamp 29.2 V) อยู่หลังฟิวส์ | ไม่ใช้ออปโต้ในวงจรนี้</text>
+  <text x="20" y="566" font-size="13" fill="#444">หมายเหตุ: ไม่มีจุดต่อ = ไม่เชื่อมกัน (เส้นข้ามแบบมีส่วนโค้ง = ไม่เชื่อม) | F1 = 1A slow-blow | D1 = SMBJ18A (unidirectional, standoff 18 V, clamp 29.2 V) อยู่หลังฟิวส์ | ไม่ใช้ออปโต้ในวงจรนี้</text>
+  <text x="20" y="590" font-size="13" fill="#444">R1 = 1 kΩ 1/4 W (TX series) | R2 = 510 Ω 1 W (K pull-up ไป VS) | R3 = 4.7 kΩ 1/4 W (ดึง D8 ลงตอนบูต) | C1 = 100 nF (กรอง VS) | ค่า R3 ยังไม่ได้วัดบนบอร์ดจริง</text>
 </svg>
