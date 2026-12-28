@@ -207,6 +207,7 @@ int main(int argc, char** argv) {
     runJob(job);
     CHECK(job.state == JobState::Failed, "job must STOP when battery drops mid-write");
     printf("  msg: %s\n", job.msg);
+#ifdef HAS_RESUME  // G-I need the resume/abort API; the original headers do not have it
   } else if (!strcmp(sc, "G")) {
     printf("G: write refused mid-way, then continue from the failed block\n");
     reset(SZ);
@@ -252,6 +253,7 @@ int main(int argc, char** argv) {
     CHECK(!job.abort(), "abort refused in critical phase");
     runJob(job);
     CHECK(job.state == JobState::Done, "job not cut short by a refused abort");
+#endif
   } else if (!strcmp(sc, "F")) {
     printf("F (H4): ECU answers with a 200-byte frame to a 1-byte request\n");
     reset(SZ);

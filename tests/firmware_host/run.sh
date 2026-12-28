@@ -14,14 +14,14 @@ if [[ "${1:-}" == "--orig" ]]; then
   for f in checksum.h config.h ecu_flash.h kline.h livemap.h; do
     git -C "$REPO" show "$REF:ecu_src/ESP8266_Firmware/include/$f" > "$OUT/inc/$f"
   done
-  INC="$OUT/inc"; DEFS=""
+  INC="$OUT/inc"; DEFS=""; SCEN="A B C D E F"  # G-I test the resume/abort API that the original headers lack
 else
-  DEFS="-DHAS_H2"
+  DEFS="-DHAS_H2 -DHAS_RESUME"; SCEN="A B C D E F G H I"
 fi
 g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall \
   -Wno-unused-function -I"$HERE/mock" -I"$INC" $DEFS -DMOTORBOY_VERSION='"test"' \
   "$HERE/test.cpp" -o "$OUT/t"
 fail=0
-for s in A B C D E F G H I; do "$OUT/t" "$s" || fail=1; done
+for s in $SCEN; do "$OUT/t" "$s" || fail=1; done
 rm -rf "$OUT"
 exit $fail
