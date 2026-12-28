@@ -1,5 +1,6 @@
 package com.motorboy.ecu
 
+import android.net.Network
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -15,12 +16,17 @@ object Discovery {
 
     class Found(val ip: String, val provisioned: Boolean)
 
-    /** First box that answers within [timeoutMs], or null. Blocking: call off the UI thread. */
-    fun find(timeoutMs: Int = 3000): Found? {
+    /**
+     * First box that answers within [timeoutMs], or null. Blocking: call off the UI thread.
+     * With [network] (the home Wi-Fi) the broadcast goes out there even when mobile data is on;
+     * if that bind fails it falls back to the default network.
+     */
+    fun find(timeoutMs: Int = 3000, network: Network? = null): Found? {
         val msg = "MOTORBOY?".toByteArray(Charsets.UTF_8)
         val bcast = InetAddress.getByName("255.255.255.255")
         val buf = ByteArray(512)
         DatagramSocket().use { s ->
+            network?.let { n -> runCatching { n.bindSocket(s) } }
             s.broadcast = true
             s.soTimeout = 400
             val deadline = System.currentTimeMillis() + timeoutMs

@@ -10,6 +10,10 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.InputType
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -42,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var spinner: ProgressBar
     private lateinit var retry: Button
+    private lateinit var setupAgain: Button
+    private var wifiCb: ConnectivityManager.NetworkCallback? = null
 
     private lateinit var ota: OtaManager
     private lateinit var setupView: ScrollView
@@ -123,6 +129,15 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.retry); visibility = View.GONE
             setOnClickListener { begin() }
         }
+        setupAgain = Button(this).apply {
+            text = "ตั้งค่ากล่องใหม่"; visibility = View.GONE
+            setOnClickListener {
+                CredentialStore.clear(this@MainActivity)
+                Ecu.token = ""
+                Ecu.host = Ecu.SETUP_HOST
+                showSetup()
+            }
+        }
         val brand = TextView(this).apply {
             text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
             setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
@@ -137,6 +152,7 @@ class MainActivity : AppCompatActivity() {
             addView(spinner, LinearLayout.LayoutParams(160, 160).apply { topMargin = 48; bottomMargin = 32 })
             addView(status)
             addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 32 })
+            addView(setupAgain, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 120).apply { topMargin = 16 })
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -219,8 +235,54 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Ecu.token = c.token
-        Ecu.network = null
+        watchWifi()
         findBox()
+    }
+
+    /**
+     * Keeps [Ecu.network] on the home Wi-Fi, so the box is reached over Wi-Fi even when mobile
+     * data is on (Android 8.1 may otherwise send LAN traffic over 4G). The MB-SETUP AP
+     * (192.168.4.x) is ignored here; setup binds it separately.
+     */
+    private fun watchWifi() {
+        if (wifiCb != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: Network) {
+                val addrs = cm.getLinkProperties(n)?.linkAddresses ?: emptyList()
+                if (addrs.any { it.address.hostAddress?.startsWith("192.168.4.") == true }) return
+                Ecu.network = n
+                runOnUiThread {
+                    if (Ecu.token.isNotEmpty() && !setupBusy && setupView.visibility != View.VISIBLE) refreshHost()
+                }
+            }
+            override fun onLost(n: Network) {
+                if (Ecu.network == n) Ecu.network = null
+            }
+        }
+        runCatching { cm.registerNetworkCallback(req, cb) }
+        wifiCb = cb
+    }
+
+    private fun stopWatchWifi() {
+        val cb = wifiCb ?: return
+        wifiCb = null
+        getSystemService(ConnectivityManager::class.java)?.let { runCatching { it.unregisterNetworkCallback(cb) } }
+        Ecu.network = null
+    }
+
+    /** Silent re-check after the Wi-Fi comes back. Reloads the page only if the box IP changed. */
+    private fun refreshHost() {
+        thread(name = "mb-rediscover") {
+            val found = runCatching { Discovery.find(3000, Ecu.network) }.getOrNull()
+            if (found != null && found.provisioned && found.ip != Ecu.host) {
+                runOnUiThread {
+                    Ecu.host = found.ip
+                    onConnected()
+                }
+            }
+        }
     }
 
     /**
@@ -231,9 +293,10 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         spinner.visibility = View.VISIBLE
         retry.visibility = View.GONE
+        setupAgain.visibility = View.GONE
         status.text = getString(R.string.connecting)
         thread(name = "mb-discover") {
-            val found = runCatching { Discovery.find(3000) }.getOrNull()
+            val found = runCatching { Discovery.find(3000, Ecu.network) }.getOrNull()
             runOnUiThread {
                 when {
                     found != null && !found.provisioned -> showSetup()
@@ -243,7 +306,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     System.currentTimeMillis() < untilMs -> findBox(untilMs)
                     else -> showFailure(getString(R.string.failed) +
-                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้ ตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่อง และกล่องเปิดอยู่")
+                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้\nตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่องและกล่องเปิดอยู่\n" +
+                        "ถ้าเปลี่ยนรหัส Wi-Fi บ้านหรือกล่องถูกรีเซ็ต ให้กด \"ตั้งค่ากล่องใหม่\"")
                 }
             }
         }
@@ -252,11 +316,8 @@ class MainActivity : AppCompatActivity() {
     private fun onConnected() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
-        if (!pageLoaded) {
-            web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
-        } else {
-            web.reload()
-        }
+        // Always load from the current Ecu.host, so a new box IP after a DHCP change is used.
+        web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
     }
 
     // ------------------------------------------------------------------ first-time setup
@@ -269,6 +330,7 @@ class MainActivity : AppCompatActivity() {
             "2) กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n" +
             "3) กรอกชื่อและรหัส Wi-Fi บ้าน (กล่องจะไปเชื่อมเราเตอร์นี้)\n" +
             "4) กดตั้งค่า แล้วเปลี่ยนมือถือกลับไป Wi-Fi บ้าน\n\n" +
+            "ถ้าเปลี่ยน Wi-Fi บ้าน: กดค้างปุ่ม FLASH บนกล่อง 5 วินาที กล่องจะกลับไปโหมด MB-SETUP ใช้รหัสเดิมบนกล่องได้\n\n" +
             "ถ้าเชื่อม MB-SETUP ไม่ได้อัตโนมัติ: เลือก MB-SETUP ในการตั้งค่า Wi-Fi ของมือถือ แล้วกลับมากดตั้งค่า"
     }
 
@@ -281,6 +343,7 @@ class MainActivity : AppCompatActivity() {
     /** Joins the open MB-SETUP AP, sends the one-time code and the home Wi-Fi name/password. */
     private fun runSetup() {
         if (setupBusy) return
+        stopWatchWifi()  // setup binds the MB-SETUP AP itself
         val code = codeInput.text.toString().trim()
         val ssid = ssidInput.text.toString().trim()
         val wpass = wifiPassInput.text.toString()
@@ -332,6 +395,7 @@ class MainActivity : AppCompatActivity() {
                 spinner.visibility = View.VISIBLE
                 retry.visibility = View.GONE
                 status.text = "ตั้งค่าเสร็จแล้ว กล่องกำลังเชื่อม Wi-Fi บ้าน\nเปลี่ยนมือถือกลับไป Wi-Fi บ้าน แล้วรอสักครู่"
+                watchWifi()
                 findBox(System.currentTimeMillis() + 90_000L)
             }
         } catch (e: Exception) {
@@ -343,6 +407,7 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         spinner.visibility = View.GONE
         retry.visibility = View.VISIBLE
+        setupAgain.visibility = View.VISIBLE
         status.text = msg
     }
 
@@ -368,6 +433,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
+        stopWatchWifi()
         web.destroy()
         super.onDestroy()
     }

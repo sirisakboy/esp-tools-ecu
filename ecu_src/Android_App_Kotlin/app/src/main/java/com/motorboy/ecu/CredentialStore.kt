@@ -19,6 +19,11 @@ object CredentialStore {
         return Credentials(token)
     }
 
+    /** Forgets the token so the setup screen opens again (e.g. after a factory reset). */
+    fun clear(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("token").commit()
+    }
+
     fun save(ctx: Context, c: Credentials) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("token", c.token)

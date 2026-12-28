@@ -54,7 +54,8 @@ FILES = {
 **ไม่มีค่าลับใน firmware หรือ APK**
 * `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
 * ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้พร้อมชื่อ/รหัส Wi-Fi บ้าน ไปที่ `POST /api/setup` ({"code","wifiSsid","wifiPass"})
-* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
+* รีเซ็ต: กดค้างปุ่ม FLASH (GPIO0) 5 วินาที ลบ Wi-Fi บ้านและ token แต่เก็บรหัสตั้งค่าไว้ ทำให้กลับไปเปิด MB-SETUP ได้
+* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) และรหัสตั้งค่า (MBK3) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
 * ค้นหากล่องบน LAN: แอป broadcast `MOTORBOY?` UDP พอร์ต 47808 กล่องตอบ `MOTORBOY {json}` (ชื่อ เวอร์ชัน สถานะตั้งค่า IP) ไม่มีความลับในข้อความนี้
 * แอปเก็บ Token ไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`) รหัส Wi-Fi บ้านไม่ถูกเก็บในแอป
 
@@ -548,6 +549,11 @@ object CredentialStore {
         return Credentials(token)
     }
 
+    /** Forgets the token so the setup screen opens again (e.g. after a factory reset). */
+    fun clear(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove("token").commit()
+    }
+
     fun save(ctx: Context, c: Credentials) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("token", c.token)
@@ -557,6 +563,7 @@ object CredentialStore {
 ''',
     'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/Discovery.kt': r'''package com.motorboy.ecu
 
+import android.net.Network
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -572,12 +579,17 @@ object Discovery {
 
     class Found(val ip: String, val provisioned: Boolean)
 
-    /** First box that answers within [timeoutMs], or null. Blocking: call off the UI thread. */
-    fun find(timeoutMs: Int = 3000): Found? {
+    /**
+     * First box that answers within [timeoutMs], or null. Blocking: call off the UI thread.
+     * With [network] (the home Wi-Fi) the broadcast goes out there even when mobile data is on;
+     * if that bind fails it falls back to the default network.
+     */
+    fun find(timeoutMs: Int = 3000, network: Network? = null): Found? {
         val msg = "MOTORBOY?".toByteArray(Charsets.UTF_8)
         val bcast = InetAddress.getByName("255.255.255.255")
         val buf = ByteArray(512)
         DatagramSocket().use { s ->
+            network?.let { n -> runCatching { n.bindSocket(s) } }
             s.broadcast = true
             s.soTimeout = 400
             val deadline = System.currentTimeMillis() + timeoutMs
@@ -661,6 +673,10 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.InputType
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -693,6 +709,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var spinner: ProgressBar
     private lateinit var retry: Button
+    private lateinit var setupAgain: Button
+    private var wifiCb: ConnectivityManager.NetworkCallback? = null
 
     private lateinit var ota: OtaManager
     private lateinit var setupView: ScrollView
@@ -774,6 +792,15 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.retry); visibility = View.GONE
             setOnClickListener { begin() }
         }
+        setupAgain = Button(this).apply {
+            text = "ตั้งค่ากล่องใหม่"; visibility = View.GONE
+            setOnClickListener {
+                CredentialStore.clear(this@MainActivity)
+                Ecu.token = ""
+                Ecu.host = Ecu.SETUP_HOST
+                showSetup()
+            }
+        }
         val brand = TextView(this).apply {
             text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
             setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
@@ -788,6 +815,7 @@ class MainActivity : AppCompatActivity() {
             addView(spinner, LinearLayout.LayoutParams(160, 160).apply { topMargin = 48; bottomMargin = 32 })
             addView(status)
             addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 32 })
+            addView(setupAgain, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 120).apply { topMargin = 16 })
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -870,8 +898,54 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Ecu.token = c.token
-        Ecu.network = null
+        watchWifi()
         findBox()
+    }
+
+    /**
+     * Keeps [Ecu.network] on the home Wi-Fi, so the box is reached over Wi-Fi even when mobile
+     * data is on (Android 8.1 may otherwise send LAN traffic over 4G). The MB-SETUP AP
+     * (192.168.4.x) is ignored here; setup binds it separately.
+     */
+    private fun watchWifi() {
+        if (wifiCb != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: Network) {
+                val addrs = cm.getLinkProperties(n)?.linkAddresses ?: emptyList()
+                if (addrs.any { it.address.hostAddress?.startsWith("192.168.4.") == true }) return
+                Ecu.network = n
+                runOnUiThread {
+                    if (Ecu.token.isNotEmpty() && !setupBusy && setupView.visibility != View.VISIBLE) refreshHost()
+                }
+            }
+            override fun onLost(n: Network) {
+                if (Ecu.network == n) Ecu.network = null
+            }
+        }
+        runCatching { cm.registerNetworkCallback(req, cb) }
+        wifiCb = cb
+    }
+
+    private fun stopWatchWifi() {
+        val cb = wifiCb ?: return
+        wifiCb = null
+        getSystemService(ConnectivityManager::class.java)?.let { runCatching { it.unregisterNetworkCallback(cb) } }
+        Ecu.network = null
+    }
+
+    /** Silent re-check after the Wi-Fi comes back. Reloads the page only if the box IP changed. */
+    private fun refreshHost() {
+        thread(name = "mb-rediscover") {
+            val found = runCatching { Discovery.find(3000, Ecu.network) }.getOrNull()
+            if (found != null && found.provisioned && found.ip != Ecu.host) {
+                runOnUiThread {
+                    Ecu.host = found.ip
+                    onConnected()
+                }
+            }
+        }
     }
 
     /**
@@ -882,9 +956,10 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         spinner.visibility = View.VISIBLE
         retry.visibility = View.GONE
+        setupAgain.visibility = View.GONE
         status.text = getString(R.string.connecting)
         thread(name = "mb-discover") {
-            val found = runCatching { Discovery.find(3000) }.getOrNull()
+            val found = runCatching { Discovery.find(3000, Ecu.network) }.getOrNull()
             runOnUiThread {
                 when {
                     found != null && !found.provisioned -> showSetup()
@@ -894,7 +969,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     System.currentTimeMillis() < untilMs -> findBox(untilMs)
                     else -> showFailure(getString(R.string.failed) +
-                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้ ตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่อง และกล่องเปิดอยู่")
+                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้\nตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่องและกล่องเปิดอยู่\n" +
+                        "ถ้าเปลี่ยนรหัส Wi-Fi บ้านหรือกล่องถูกรีเซ็ต ให้กด \"ตั้งค่ากล่องใหม่\"")
                 }
             }
         }
@@ -903,11 +979,8 @@ class MainActivity : AppCompatActivity() {
     private fun onConnected() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
-        if (!pageLoaded) {
-            web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
-        } else {
-            web.reload()
-        }
+        // Always load from the current Ecu.host, so a new box IP after a DHCP change is used.
+        web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
     }
 
     // ------------------------------------------------------------------ first-time setup
@@ -920,6 +993,7 @@ class MainActivity : AppCompatActivity() {
             "2) กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n" +
             "3) กรอกชื่อและรหัส Wi-Fi บ้าน (กล่องจะไปเชื่อมเราเตอร์นี้)\n" +
             "4) กดตั้งค่า แล้วเปลี่ยนมือถือกลับไป Wi-Fi บ้าน\n\n" +
+            "ถ้าเปลี่ยน Wi-Fi บ้าน: กดค้างปุ่ม FLASH บนกล่อง 5 วินาที กล่องจะกลับไปโหมด MB-SETUP ใช้รหัสเดิมบนกล่องได้\n\n" +
             "ถ้าเชื่อม MB-SETUP ไม่ได้อัตโนมัติ: เลือก MB-SETUP ในการตั้งค่า Wi-Fi ของมือถือ แล้วกลับมากดตั้งค่า"
     }
 
@@ -932,6 +1006,7 @@ class MainActivity : AppCompatActivity() {
     /** Joins the open MB-SETUP AP, sends the one-time code and the home Wi-Fi name/password. */
     private fun runSetup() {
         if (setupBusy) return
+        stopWatchWifi()  // setup binds the MB-SETUP AP itself
         val code = codeInput.text.toString().trim()
         val ssid = ssidInput.text.toString().trim()
         val wpass = wifiPassInput.text.toString()
@@ -983,6 +1058,7 @@ class MainActivity : AppCompatActivity() {
                 spinner.visibility = View.VISIBLE
                 retry.visibility = View.GONE
                 status.text = "ตั้งค่าเสร็จแล้ว กล่องกำลังเชื่อม Wi-Fi บ้าน\nเปลี่ยนมือถือกลับไป Wi-Fi บ้าน แล้วรอสักครู่"
+                watchWifi()
                 findBox(System.currentTimeMillis() + 90_000L)
             }
         } catch (e: Exception) {
@@ -994,6 +1070,7 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         spinner.visibility = View.GONE
         retry.visibility = View.VISIBLE
+        setupAgain.visibility = View.VISIBLE
         status.text = msg
     }
 
@@ -1019,6 +1096,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
+        stopWatchWifi()
         web.destroy()
         super.onDestroy()
     }
@@ -1733,7 +1811,7 @@ board = nodemcuv2
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.1\"
+    -D MOTORBOY_VERSION=\"demo-0.1.2\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -3584,18 +3662,19 @@ namespace prov {
 
 static const char* kSetupFile = "/setup.json";
 static const char* kSetupSsid = "MB-SETUP";  // open AP used only until setup is done
-static const uint32_t kMagic = 0x4D424B32UL;  // "MBK2": home Wi-Fi SSID/password + app token
+static const uint32_t kMagic = 0x4D424B33UL;  // "MBK3": home Wi-Fi SSID/password + app token + setup code
 
 struct Record {
   uint32_t magic;
   char ssid[33];   // home router SSID (typed in the app during setup)
   char pass[65];   // home router password (WPA2, 8-63 chars)
   char token[65];  // app token, generated by the device
+  char code[17];   // one-time setup code as printed on the box; kept so a factory reset can reopen setup
   uint32_t crc;
 };
 
 struct Secrets {
-  String ssid, pass, token;
+  String ssid, pass, token, code;
 };
 
 static bool ready = false;  // true once the EEPROM record is valid
@@ -3621,10 +3700,11 @@ inline bool loadSecrets() {
   ready = false;
   if (r.magic != kMagic) return false;
   if (crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc)) != r.crc) return false;
-  r.ssid[32] = r.pass[64] = r.token[64] = 0;
+  r.ssid[32] = r.pass[64] = r.token[64] = r.code[16] = 0;
   cur.ssid = r.ssid;
   cur.pass = r.pass;
   cur.token = r.token;
+  cur.code = r.code;
   ready = cur.token.length() >= 32 && cur.ssid.length() > 0;
   return ready;
 }
@@ -3639,6 +3719,7 @@ inline bool saveSecrets(const Secrets& s) {
   strncpy(r.ssid, s.ssid.c_str(), 32);
   strncpy(r.pass, s.pass.c_str(), 64);
   strncpy(r.token, s.token.c_str(), 64);
+  strncpy(r.code, s.code.c_str(), 16);
   r.crc = crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc));
   EEPROM.begin(sizeof(Record));
   EEPROM.put(0, r);
@@ -3670,6 +3751,22 @@ inline String randomPass(size_t n) {
 // The Wi-Fi name and password come from the app (home router); only the app token is generated here.
 inline String newToken() { return randomHex(32); }
 
+// Factory reset (physical button held for 5 s): wipes the home Wi-Fi and the app token, keeps the
+// setup code, so the box goes back to MB-SETUP and the same code opens setup again.
+inline bool factoryReset() {
+  if (cur.code.length() < 6) return false;  // nothing to reopen setup with
+  Record r;
+  memset(&r, 0, sizeof(r));
+  r.magic = kMagic;
+  strncpy(r.code, cur.code.c_str(), 16);
+  r.crc = crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc));
+  EEPROM.begin(sizeof(Record));
+  EEPROM.put(0, r);
+  if (!EEPROM.commit()) return false;
+  loadSecrets();  // ready is false now (no token)
+  return true;
+}
+
 // Setup code: stored by the factory build as {"code":"XXXX-XXXX"}. Compared case-insensitively,
 // ignoring '-' and spaces.
 inline String normalizeCode(const String& in) {
@@ -3688,21 +3785,33 @@ inline String normalizeCode(const String& in) {
 static const char* kDemoCode = "DEMO2026";
 inline bool setupPending() { return !ready; }
 #else
-inline bool setupPending() { return LittleFS.exists(kSetupFile); }
+// Setup is open while the box has no home Wi-Fi: first boot (setup.json present) or after a factory reset (code in EEPROM).
+inline bool setupPending() { return !ready && (LittleFS.exists(kSetupFile) || cur.code.length() >= 6); }
 #endif
 
+// The code the box expects: from /setup.json on first boot, otherwise the copy kept in EEPROM.
+inline String wantedCode() {
+#ifdef MB_DEMO
+  return String(kDemoCode);
+#endif
+  if (LittleFS.exists(kSetupFile)) {
+    File f = LittleFS.open(kSetupFile, "r");
+    if (!f) return String();
+    String body = f.readString();
+    f.close();
+    int k = body.indexOf("\"code\"");
+    if (k < 0) return String();
+    int q1 = body.indexOf('"', body.indexOf(':', k) + 1);
+    if (q1 < 0) return String();
+    int q2 = body.indexOf('"', q1 + 1);
+    if (q2 < 0) return String();
+    return body.substring(q1 + 1, q2);
+  }
+  return cur.code;
+}
+
 inline bool codeMatchesFile(const String& entered) {
-  File f = LittleFS.open(kSetupFile, "r");
-  if (!f) return false;
-  String body = f.readString();
-  f.close();
-  int k = body.indexOf("\"code\"");
-  if (k < 0) return false;
-  int q1 = body.indexOf('"', body.indexOf(':', k) + 1);
-  if (q1 < 0) return false;
-  int q2 = body.indexOf('"', q1 + 1);
-  if (q2 < 0) return false;
-  String want = normalizeCode(body.substring(q1 + 1, q2));
+  String want = normalizeCode(wantedCode());
   String got = normalizeCode(entered);
   if (want.length() < 6 || want.length() != got.length()) return false;
   uint8_t d = 0;
@@ -4286,6 +4395,7 @@ static void apiSetup() {
   s.ssid = in["wifiSsid"].as<String>();
   s.pass = in["wifiPass"].as<String>();
   s.token = prov::newToken();
+  s.code = prov::wantedCode();  // kept in EEPROM so a factory reset can reopen setup
   if (s.ssid.length() == 0 || s.ssid.length() > 32) return sendErr(400, "ชื่อ Wi-Fi ไม่ถูกต้อง");
   if (s.pass.length() < 8 || s.pass.length() > 63) return sendErr(400, "รหัส Wi-Fi ต้องมี 8-63 ตัวอักษร");
   if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
@@ -4295,6 +4405,25 @@ static void apiSetup() {
   d["token"] = s.token;
   sendJson(d);
   rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
+}
+
+// ------------------------------------------------------------------ factory reset button
+// The FLASH button on NodeMCU / D1 mini is GPIO0. Holding it for 5 s while the box is set up wipes
+// the home Wi-Fi and token and reboots into MB-SETUP. GPIO0 is not used by the K-Line or the wiring.
+static const uint8_t RESET_PIN = 0;
+static const uint32_t RESET_HOLD_MS = 5000;
+static uint32_t resetPressedAt = 0;
+
+static void factoryResetPoll() {
+  if (!prov::ready || job.busy()) { resetPressedAt = 0; return; }
+  if (digitalRead(RESET_PIN) != LOW) { resetPressedAt = 0; return; }
+  if (!resetPressedAt) { resetPressedAt = millis(); return; }
+  if (millis() - resetPressedAt < RESET_HOLD_MS) return;
+  resetPressedAt = 0;
+  if (prov::factoryReset()) {
+    Serial1.println("factory reset: back to MB-SETUP");
+    rebootAt = millis() + 900;
+  }
 }
 
 void setup() {
@@ -4308,6 +4437,7 @@ void setup() {
   liveData.load();
   setupWifi();
   disco.begin(DISCO_PORT);
+  pinMode(RESET_PIN, INPUT_PULLUP);
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
@@ -4338,6 +4468,7 @@ void setup() {
 void loop() {
   server.handleClient();
   discoveryPoll();
+  factoryResetPoll();
   job.step();
   if (!job.busy()) livePoll();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {

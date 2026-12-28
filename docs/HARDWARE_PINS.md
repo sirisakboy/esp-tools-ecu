@@ -10,6 +10,7 @@ datasheet อ้างอิง: ST L9637 (SO8), Doc ID 1765 Rev 8 — https://w
 | GPIO15 (TX) | D8 | UART0 TX ไป transceiver TX | `kline.h` `begin()` — `Serial.swap()` |
 | GPIO13 (RX) | D7 | UART0 RX จาก transceiver RX | `kline.h` `begin()` — `Serial.swap()` |
 | GPIO2 (TX) | D4 | Debug `Serial1` 115200 | `main.cpp` `setup()` |
+| GPIO0 (FLASH) | D3 | ปุ่ม FLASH บนบอร์ด (ไม่ต้องต่อสายเพิ่ม): กดค้าง 5 วินาทีขณะใช้งาน = ลบ Wi-Fi บ้านและ token กลับไปโหมดตั้งค่า | `main.cpp` `factoryResetPoll()` |
 
 ไม่มีการเรียก `pinMode`, `digitalWrite`, `analogRead` หรือ interrupt ในโค้ด
 การสร้าง wake-up ทำโดย UART เองที่ 129 baud โดยส่ง `0x00` (`kline.h` `wake()`)

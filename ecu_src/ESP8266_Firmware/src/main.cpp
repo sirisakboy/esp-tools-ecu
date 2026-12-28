@@ -564,6 +564,7 @@ static void apiSetup() {
   s.ssid = in["wifiSsid"].as<String>();
   s.pass = in["wifiPass"].as<String>();
   s.token = prov::newToken();
+  s.code = prov::wantedCode();  // kept in EEPROM so a factory reset can reopen setup
   if (s.ssid.length() == 0 || s.ssid.length() > 32) return sendErr(400, "ชื่อ Wi-Fi ไม่ถูกต้อง");
   if (s.pass.length() < 8 || s.pass.length() > 63) return sendErr(400, "รหัส Wi-Fi ต้องมี 8-63 ตัวอักษร");
   if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
@@ -573,6 +574,25 @@ static void apiSetup() {
   d["token"] = s.token;
   sendJson(d);
   rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
+}
+
+// ------------------------------------------------------------------ factory reset button
+// The FLASH button on NodeMCU / D1 mini is GPIO0. Holding it for 5 s while the box is set up wipes
+// the home Wi-Fi and token and reboots into MB-SETUP. GPIO0 is not used by the K-Line or the wiring.
+static const uint8_t RESET_PIN = 0;
+static const uint32_t RESET_HOLD_MS = 5000;
+static uint32_t resetPressedAt = 0;
+
+static void factoryResetPoll() {
+  if (!prov::ready || job.busy()) { resetPressedAt = 0; return; }
+  if (digitalRead(RESET_PIN) != LOW) { resetPressedAt = 0; return; }
+  if (!resetPressedAt) { resetPressedAt = millis(); return; }
+  if (millis() - resetPressedAt < RESET_HOLD_MS) return;
+  resetPressedAt = 0;
+  if (prov::factoryReset()) {
+    Serial1.println("factory reset: back to MB-SETUP");
+    rebootAt = millis() + 900;
+  }
 }
 
 void setup() {
@@ -586,6 +606,7 @@ void setup() {
   liveData.load();
   setupWifi();
   disco.begin(DISCO_PORT);
+  pinMode(RESET_PIN, INPUT_PULLUP);
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
@@ -616,6 +637,7 @@ void setup() {
 void loop() {
   server.handleClient();
   discoveryPoll();
+  factoryResetPoll();
   job.step();
   if (!job.busy()) livePoll();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {

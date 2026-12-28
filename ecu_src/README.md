@@ -11,7 +11,8 @@
 **ไม่มีค่าลับใน firmware หรือ APK**
 * `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
 * ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้พร้อมชื่อ/รหัส Wi-Fi บ้าน ไปที่ `POST /api/setup` ({"code","wifiSsid","wifiPass"})
-* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
+* รีเซ็ต: กดค้างปุ่ม FLASH (GPIO0) 5 วินาที ลบ Wi-Fi บ้านและ token แต่เก็บรหัสตั้งค่าไว้ ทำให้กลับไปเปิด MB-SETUP ได้
+* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) และรหัสตั้งค่า (MBK3) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
 * ค้นหากล่องบน LAN: แอป broadcast `MOTORBOY?` UDP พอร์ต 47808 กล่องตอบ `MOTORBOY {json}` (ชื่อ เวอร์ชัน สถานะตั้งค่า IP) ไม่มีความลับในข้อความนี้
 * แอปเก็บ Token ไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`) รหัส Wi-Fi บ้านไม่ถูกเก็บในแอป
 
