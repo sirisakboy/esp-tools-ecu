@@ -1,5 +1,17 @@
 {
   "schema": 1,
-  "note": "Seed profiles shipped with the app. Fields: ecmId (hex, as shown by the box as link.id), model, year, ecuCode, sizeBytes, checksumOffset, checksumAlgo. null = not known yet. Add verified rows here; learned rows are kept on the phone and exported from the app.",
+  "note": "ฐานข้อมูลโปรไฟล์ ECU หลักของโปรเจกต์ แก้ไขที่นี่เท่านั้น แอป Android จะคัดลอกไฟล์นี้ตอน build (gen/embed.py). ค่าที่ยังไม่รู้ให้เป็น null",
+  "fields": {
+    "id": "รหัสภายในที่ไม่ซ้ำ เช่น HND-0001",
+    "ecmId": "ECM ID แบบ hex ตัวพิมพ์ใหญ่ ตรงกับ link.id ที่กล่องส่งมา",
+    "ecuCode": "รหัสกล่อง ECU (part number) หรือ null",
+    "model": "ชื่อรุ่นรถที่แอปแสดง เช่น Honda Civic",
+    "year": "ปีที่ผลิต เช่น 2001-2003",
+    "sizeBytes": "ขนาดไฟล์ flash เป็นไบต์ หรือ null",
+    "checksumOffset": "ตำแหน่ง checksum (ไบต์) หรือ null ถ้ายังไม่ยืนยัน",
+    "checksumAlgo": "ชื่ออัลกอริทึม checksum หรือ null",
+    "status": "seed (ยังไม่ยืนยัน) | verified (ยืนยันกับไฟล์จริงแล้ว)",
+    "source": "ที่มาของข้อมูล เช่น ชื่อเอกสาร หรือ learned-app"
+  },
   "profiles": []
 }

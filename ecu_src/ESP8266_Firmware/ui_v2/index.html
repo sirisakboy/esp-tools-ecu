@@ -244,6 +244,8 @@ button{font:inherit;color:inherit}
       <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
       <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
       <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <div class="desc mono" id="prof-next"></div>
+      <button class="btn btn-out" id="btn-prof-reset" type="button">เริ่มรอบใหม่ (นับเป็น read0)</button>
       <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
       <div class="desc mono" id="prof-msg"></div>
     </div>
@@ -844,6 +846,7 @@ function renderChecksum(info) {
  * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
 let profKey = '';
 let profLast = null;  // last status seen by profileRender (used by the save button)
+let profMatch = null; // last match result (profile row, ecuCode, checksumOffset)
 function profBridge(fn, ...args) {
   try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
 }
@@ -864,7 +867,10 @@ function profileRender(s) {
     profBridge('profileLearn', ecm, String(size), '', '', '');
   }
   const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  profMatch = m;
   const p = m.profile;
+  const nx = window.MotorBoyNative.dumpNext(ecm);
+  $('prof-next').textContent = 'ไฟล์ dump ถัดไป: ' + nx + (nx === 'read0' ? ' (ก่อนซ่อม)' : ' (หลังซ่อม)');
   if (!p) {
     $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
   } else {
@@ -884,6 +890,13 @@ function initNativeProfile() {
     const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
     $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
     profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-reset').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    window.MotorBoyNative.dumpReset(ecm);
+    $('prof-msg').textContent = 'เริ่มรอบใหม่แล้ว ไฟล์ถัดไปเป็น read0';
+    profKey = '';
   });
   $('btn-prof-export').addEventListener('click', () => {
     const where = window.MotorBoyNative.profileExport();
@@ -1014,9 +1027,19 @@ async function connectEcu() {
   } catch (e) {}
 }
 
+// Dump file name rule (profiles/README.md): read0_<ECU>_<ECM ID>_<CS offset>.bin, read0 first, then read1.
+function dumpFileName() {
+  const ecm = (profLast && profLast.link && profLast.link.id) || '';
+  if (!ecm || !window.MotorBoyNative || typeof MotorBoyNative.dumpName !== 'function') return '';
+  const code = $('prof-code').value || (profMatch && profMatch.profile && profMatch.profile.ecuCode) || '';
+  const off = profMatch && profMatch.profile ? profMatch.profile.checksumOffset : null;
+  return MotorBoyNative.dumpName(ecm, code, off === null || off === undefined ? '' : String(off)) || '';
+}
+
 async function downloadFile(which) {
   const path = S.backend.downloadPath(which);
-  const name = 'motorboy_' + which + '.bin';
+  let name = 'motorboy_' + which + '.bin';
+  if (which === 'dump') name = dumpFileName() || name;
   if (window.MotorBoyNative && typeof MotorBoyNative.download === 'function' && !S.demo) {
     MotorBoyNative.download(path, name);
     log('ส่งคำสั่งบันทึก ' + name + ' ไปยังแอป', 's');

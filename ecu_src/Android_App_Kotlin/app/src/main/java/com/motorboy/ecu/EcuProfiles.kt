@@ -105,6 +105,44 @@ object EcuProfiles {
             .put("seen", 0)
             .put("firstSeen", now)
 
+    // ------------------------------------------------------------ dump file names
+    // Rule (profiles/README.md): <read0|read1>_<ECU code or NOECU>_<ECM ID>_<CS offset or NOCS>.bin
+    // read0 = first read of an ECM ID (before repair), read1 = the read after it. One of each per ECM ID.
+
+    private fun token(s: String) = s.trim().uppercase().replace(Regex("[^A-Z0-9-]"), "")
+
+    private fun nextState(root: JSONObject, id: String): String {
+        val done = root.optJSONObject("dumps")?.optJSONObject(id)
+        return if (done?.optBoolean("read0", false) == true) "read1" else "read0"
+    }
+
+    /** Which read the next dump of this ECM ID will be. */
+    fun dumpNext(ctx: Context, ecmId: String): String = nextState(readLearned(ctx), norm(ecmId))
+
+    /** File name for the next dump of this ECM ID; remembers that the state was used. */
+    @Synchronized
+    fun dumpName(ctx: Context, ecmId: String, ecuCode: String, csOffset: String): String {
+        val id = norm(ecmId)
+        require(id.isNotEmpty()) { "ไม่มี ECM ID" }
+        val root = readLearned(ctx)
+        val state = nextState(root, id)
+        val dumps = root.optJSONObject("dumps") ?: JSONObject().also { root.put("dumps", it) }
+        val entry = dumps.optJSONObject(id) ?: JSONObject().also { dumps.put(id, it) }
+        entry.put(state, true)
+        learnedFile(ctx).writeText(root.toString(2))
+        val ecu = token(ecuCode).ifEmpty { "NOECU" }
+        val cs = csOffset.trim().toLongOrNull()?.let { "CS%04X".format(it) } ?: "NOCS"
+        return "${state}_${ecu}_${id}_${cs}.bin"
+    }
+
+    /** Start a new car with the same ECM ID: the next dump becomes read0 again. */
+    @Synchronized
+    fun dumpReset(ctx: Context, ecmId: String) {
+        val root = readLearned(ctx)
+        root.optJSONObject("dumps")?.remove(norm(ecmId))
+        learnedFile(ctx).writeText(root.toString(2))
+    }
+
     /** Learned rows as text, for export to Downloads. */
     fun learnedText(ctx: Context): String = readLearned(ctx).toString(2)
 }

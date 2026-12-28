@@ -1,4 +1,7 @@
-import os, sys
+import os, shutil, sys
+# The app ships a copy of the profile database. profiles/ecu_profiles.json is the only source.
+os.makedirs("ecu_src/Android_App_Kotlin/app/src/main/assets", exist_ok=True)
+shutil.copyfile("profiles/ecu_profiles.json", "ecu_src/Android_App_Kotlin/app/src/main/assets/ecu_profiles.json")
 SRC = "ecu_src"
 tpl = open("gen/builder_template.py", encoding="utf-8").read()
 entries = []

@@ -170,8 +170,8 @@ org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
 android.useAndroidX=true
 kotlin.code.style=official
 android.nonTransitiveRClass=true
-# OTA manifest for the demo firmware (published by CI into firmware/demo/). Empty = OTA disabled.
-MB_OTA_URL=https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/main/firmware/demo/manifest.json
+# OTA manifest for the demo firmware (published by CI into firmware/demo/). Test phase: this branch. Switch to main after the merge.
+MB_OTA_URL=https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/manifest.json
 ''',
     'Android_App_Kotlin/gradlew': r'''#!/bin/sh
 
@@ -530,7 +530,19 @@ dependencies {
 ''',
     'Android_App_Kotlin/app/src/main/assets/ecu_profiles.json': r'''{
   "schema": 1,
-  "note": "Seed profiles shipped with the app. Fields: ecmId (hex, as shown by the box as link.id), model, year, ecuCode, sizeBytes, checksumOffset, checksumAlgo. null = not known yet. Add verified rows here; learned rows are kept on the phone and exported from the app.",
+  "note": "ฐานข้อมูลโปรไฟล์ ECU หลักของโปรเจกต์ แก้ไขที่นี่เท่านั้น แอป Android จะคัดลอกไฟล์นี้ตอน build (gen/embed.py). ค่าที่ยังไม่รู้ให้เป็น null",
+  "fields": {
+    "id": "รหัสภายในที่ไม่ซ้ำ เช่น HND-0001",
+    "ecmId": "ECM ID แบบ hex ตัวพิมพ์ใหญ่ ตรงกับ link.id ที่กล่องส่งมา",
+    "ecuCode": "รหัสกล่อง ECU (part number) หรือ null",
+    "model": "ชื่อรุ่นรถที่แอปแสดง เช่น Honda Civic",
+    "year": "ปีที่ผลิต เช่น 2001-2003",
+    "sizeBytes": "ขนาดไฟล์ flash เป็นไบต์ หรือ null",
+    "checksumOffset": "ตำแหน่ง checksum (ไบต์) หรือ null ถ้ายังไม่ยืนยัน",
+    "checksumAlgo": "ชื่ออัลกอริทึม checksum หรือ null",
+    "status": "seed (ยังไม่ยืนยัน) | verified (ยืนยันกับไฟล์จริงแล้ว)",
+    "source": "ที่มาของข้อมูล เช่น ชื่อเอกสาร หรือ learned-app"
+  },
   "profiles": []
 }
 ''',
@@ -773,6 +785,44 @@ object EcuProfiles {
             .put("source", "learned")
             .put("seen", 0)
             .put("firstSeen", now)
+
+    // ------------------------------------------------------------ dump file names
+    // Rule (profiles/README.md): <read0|read1>_<ECU code or NOECU>_<ECM ID>_<CS offset or NOCS>.bin
+    // read0 = first read of an ECM ID (before repair), read1 = the read after it. One of each per ECM ID.
+
+    private fun token(s: String) = s.trim().uppercase().replace(Regex("[^A-Z0-9-]"), "")
+
+    private fun nextState(root: JSONObject, id: String): String {
+        val done = root.optJSONObject("dumps")?.optJSONObject(id)
+        return if (done?.optBoolean("read0", false) == true) "read1" else "read0"
+    }
+
+    /** Which read the next dump of this ECM ID will be. */
+    fun dumpNext(ctx: Context, ecmId: String): String = nextState(readLearned(ctx), norm(ecmId))
+
+    /** File name for the next dump of this ECM ID; remembers that the state was used. */
+    @Synchronized
+    fun dumpName(ctx: Context, ecmId: String, ecuCode: String, csOffset: String): String {
+        val id = norm(ecmId)
+        require(id.isNotEmpty()) { "ไม่มี ECM ID" }
+        val root = readLearned(ctx)
+        val state = nextState(root, id)
+        val dumps = root.optJSONObject("dumps") ?: JSONObject().also { root.put("dumps", it) }
+        val entry = dumps.optJSONObject(id) ?: JSONObject().also { dumps.put(id, it) }
+        entry.put(state, true)
+        learnedFile(ctx).writeText(root.toString(2))
+        val ecu = token(ecuCode).ifEmpty { "NOECU" }
+        val cs = csOffset.trim().toLongOrNull()?.let { "CS%04X".format(it) } ?: "NOCS"
+        return "${state}_${ecu}_${id}_${cs}.bin"
+    }
+
+    /** Start a new car with the same ECM ID: the next dump becomes read0 again. */
+    @Synchronized
+    fun dumpReset(ctx: Context, ecmId: String) {
+        val root = readLearned(ctx)
+        root.optJSONObject("dumps")?.remove(norm(ecmId))
+        learnedFile(ctx).writeText(root.toString(2))
+    }
 
     /** Learned rows as text, for export to Downloads. */
     fun learnedText(ctx: Context): String = readLearned(ctx).toString(2)
@@ -1283,6 +1333,21 @@ class NativeBridge(
         EcuProfiles.learn(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L, model, year, ecuCode).toString()
     }.getOrElse { "{\"error\":\"${(it.message ?: "learn failed").replace("\"", "'")}\"}" }
 
+    /** Which read the next dump will be: "read0" (before repair) or "read1" (after). */
+    @JavascriptInterface
+    fun dumpNext(ecmId: String): String = runCatching { EcuProfiles.dumpNext(ctx, ecmId) }.getOrElse { "read0" }
+
+    /** File name for the next dump (rule in profiles/README.md). Empty string on error. */
+    @JavascriptInterface
+    fun dumpName(ecmId: String, ecuCode: String, csOffset: String): String =
+        runCatching { EcuProfiles.dumpName(ctx, ecmId, ecuCode, csOffset) }.getOrElse { "" }
+
+    /** Start a new car with this ECM ID (the next dump becomes read0). */
+    @JavascriptInterface
+    fun dumpReset(ecmId: String) {
+        runCatching { EcuProfiles.dumpReset(ctx, ecmId) }
+    }
+
     /** Save all learned profiles to Downloads/MotorBoy so they can be sent to the repository. */
     @JavascriptInterface
     fun profileExport(): String = runCatching {
@@ -1302,8 +1367,7 @@ class NativeBridge(
             try {
                 val c = Ecu.open(path, 6000, 60_000)
                 if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
-                val fileName = safe.removeSuffix(".bin") + "_" + stamp + ".bin"
+                val fileName = if (safe.endsWith(".bin")) safe else "$safe.bin"  // name is set by the caller (dump naming rule)
                 val where = save(fileName) { out -> c.inputStream.use { it.copyTo(out) } }
                 c.disconnect()
                 runUi { Toast.makeText(ctx, "บันทึกแล้ว: $where", Toast.LENGTH_LONG).show() }
@@ -2000,7 +2064,7 @@ board = nodemcuv2
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.7\"
+    -D MOTORBOY_VERSION=\"demo-0.1.8\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -2257,6 +2321,8 @@ button{font:inherit;color:inherit}
       <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
       <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
       <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <div class="desc mono" id="prof-next"></div>
+      <button class="btn btn-out" id="btn-prof-reset" type="button">เริ่มรอบใหม่ (นับเป็น read0)</button>
       <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
       <div class="desc mono" id="prof-msg"></div>
     </div>
@@ -2857,6 +2923,7 @@ function renderChecksum(info) {
  * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
 let profKey = '';
 let profLast = null;  // last status seen by profileRender (used by the save button)
+let profMatch = null; // last match result (profile row, ecuCode, checksumOffset)
 function profBridge(fn, ...args) {
   try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
 }
@@ -2877,7 +2944,10 @@ function profileRender(s) {
     profBridge('profileLearn', ecm, String(size), '', '', '');
   }
   const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  profMatch = m;
   const p = m.profile;
+  const nx = window.MotorBoyNative.dumpNext(ecm);
+  $('prof-next').textContent = 'ไฟล์ dump ถัดไป: ' + nx + (nx === 'read0' ? ' (ก่อนซ่อม)' : ' (หลังซ่อม)');
   if (!p) {
     $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
   } else {
@@ -2897,6 +2967,13 @@ function initNativeProfile() {
     const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
     $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
     profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-reset').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    window.MotorBoyNative.dumpReset(ecm);
+    $('prof-msg').textContent = 'เริ่มรอบใหม่แล้ว ไฟล์ถัดไปเป็น read0';
+    profKey = '';
   });
   $('btn-prof-export').addEventListener('click', () => {
     const where = window.MotorBoyNative.profileExport();
@@ -3027,9 +3104,19 @@ async function connectEcu() {
   } catch (e) {}
 }
 
+// Dump file name rule (profiles/README.md): read0_<ECU>_<ECM ID>_<CS offset>.bin, read0 first, then read1.
+function dumpFileName() {
+  const ecm = (profLast && profLast.link && profLast.link.id) || '';
+  if (!ecm || !window.MotorBoyNative || typeof MotorBoyNative.dumpName !== 'function') return '';
+  const code = $('prof-code').value || (profMatch && profMatch.profile && profMatch.profile.ecuCode) || '';
+  const off = profMatch && profMatch.profile ? profMatch.profile.checksumOffset : null;
+  return MotorBoyNative.dumpName(ecm, code, off === null || off === undefined ? '' : String(off)) || '';
+}
+
 async function downloadFile(which) {
   const path = S.backend.downloadPath(which);
-  const name = 'motorboy_' + which + '.bin';
+  let name = 'motorboy_' + which + '.bin';
+  if (which === 'dump') name = dumpFileName() || name;
   if (window.MotorBoyNative && typeof MotorBoyNative.download === 'function' && !S.demo) {
     MotorBoyNative.download(path, name);
     log('ส่งคำสั่งบันทึก ' + name + ' ไปยังแอป', 's');
@@ -5401,6 +5488,8 @@ button{font:inherit;color:inherit}
       <input id="prof-year" class="sel" type="text" maxlength="12" placeholder="ปี เช่น 2001-2003">
       <input id="prof-code" class="sel" type="text" maxlength="32" placeholder="รหัสกล่อง ECU (ถ้ารู้)">
       <button class="btn btn-cy" id="btn-prof-save" type="button" disabled>บันทึกโปรไฟล์นี้</button>
+      <div class="desc mono" id="prof-next"></div>
+      <button class="btn btn-out" id="btn-prof-reset" type="button">เริ่มรอบใหม่ (นับเป็น read0)</button>
       <button class="btn btn-out" id="btn-prof-export" type="button">ส่งออกข้อมูลที่เรียนรู้ (Downloads)</button>
       <div class="desc mono" id="prof-msg"></div>
     </div>
@@ -6001,6 +6090,7 @@ function renderChecksum(info) {
  * Matching: same ECM ID + same file size = strongest; same ECM ID only = weaker. checksumOffset is shown when known. */
 let profKey = '';
 let profLast = null;  // last status seen by profileRender (used by the save button)
+let profMatch = null; // last match result (profile row, ecuCode, checksumOffset)
 function profBridge(fn, ...args) {
   try { return JSON.parse(window.MotorBoyNative[fn](...args)); } catch (e) { return null; }
 }
@@ -6021,7 +6111,10 @@ function profileRender(s) {
     profBridge('profileLearn', ecm, String(size), '', '', '');
   }
   const m = profBridge('profileMatch', ecm, String(size)) || { confidence: 'none' };
+  profMatch = m;
   const p = m.profile;
+  const nx = window.MotorBoyNative.dumpNext(ecm);
+  $('prof-next').textContent = 'ไฟล์ dump ถัดไป: ' + nx + (nx === 'read0' ? ' (ก่อนซ่อม)' : ' (หลังซ่อม)');
   if (!p) {
     $('prof-match').textContent = 'ยังไม่รู้จักรุ่นนี้ · ระบบเก็บ ECM ID นี้ไว้แล้ว ใส่ชื่อรุ่นแล้วกดบันทึก';
   } else {
@@ -6041,6 +6134,13 @@ function initNativeProfile() {
     const r = profBridge('profileLearn', ecm, String(size), $('prof-model').value, $('prof-year').value, $('prof-code').value);
     $('prof-msg').textContent = (r && !r.error) ? 'บันทึกแล้ว · เคยเชื่อมต่อ ' + (r.seen || 0) + ' ครั้ง' : 'บันทึกไม่สำเร็จ ' + ((r && r.error) || '');
     profKey = '';  // re-match on the next poll
+  });
+  $('btn-prof-reset').addEventListener('click', () => {
+    const ecm = (profLast && profLast.link && profLast.link.id) || '';
+    if (!ecm) return;
+    window.MotorBoyNative.dumpReset(ecm);
+    $('prof-msg').textContent = 'เริ่มรอบใหม่แล้ว ไฟล์ถัดไปเป็น read0';
+    profKey = '';
   });
   $('btn-prof-export').addEventListener('click', () => {
     const where = window.MotorBoyNative.profileExport();
@@ -6171,9 +6271,19 @@ async function connectEcu() {
   } catch (e) {}
 }
 
+// Dump file name rule (profiles/README.md): read0_<ECU>_<ECM ID>_<CS offset>.bin, read0 first, then read1.
+function dumpFileName() {
+  const ecm = (profLast && profLast.link && profLast.link.id) || '';
+  if (!ecm || !window.MotorBoyNative || typeof MotorBoyNative.dumpName !== 'function') return '';
+  const code = $('prof-code').value || (profMatch && profMatch.profile && profMatch.profile.ecuCode) || '';
+  const off = profMatch && profMatch.profile ? profMatch.profile.checksumOffset : null;
+  return MotorBoyNative.dumpName(ecm, code, off === null || off === undefined ? '' : String(off)) || '';
+}
+
 async function downloadFile(which) {
   const path = S.backend.downloadPath(which);
-  const name = 'motorboy_' + which + '.bin';
+  let name = 'motorboy_' + which + '.bin';
+  if (which === 'dump') name = dumpFileName() || name;
   if (window.MotorBoyNative && typeof MotorBoyNative.download === 'function' && !S.demo) {
     MotorBoyNative.download(path, name);
     log('ส่งคำสั่งบันทึก ' + name + ' ไปยังแอป', 's');

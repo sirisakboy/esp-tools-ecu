@@ -72,6 +72,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 gen/embed.py
+      - name: Profile repository layout (profiles/)
+        run: python3 profiles/tools/check_profiles.py
       - name: Committed generator output must match
         run: |
           git diff --exit-code

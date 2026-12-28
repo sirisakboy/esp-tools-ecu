@@ -62,6 +62,21 @@ class NativeBridge(
         EcuProfiles.learn(ctx, ecmId, sizeBytes.toLongOrNull() ?: 0L, model, year, ecuCode).toString()
     }.getOrElse { "{\"error\":\"${(it.message ?: "learn failed").replace("\"", "'")}\"}" }
 
+    /** Which read the next dump will be: "read0" (before repair) or "read1" (after). */
+    @JavascriptInterface
+    fun dumpNext(ecmId: String): String = runCatching { EcuProfiles.dumpNext(ctx, ecmId) }.getOrElse { "read0" }
+
+    /** File name for the next dump (rule in profiles/README.md). Empty string on error. */
+    @JavascriptInterface
+    fun dumpName(ecmId: String, ecuCode: String, csOffset: String): String =
+        runCatching { EcuProfiles.dumpName(ctx, ecmId, ecuCode, csOffset) }.getOrElse { "" }
+
+    /** Start a new car with this ECM ID (the next dump becomes read0). */
+    @JavascriptInterface
+    fun dumpReset(ecmId: String) {
+        runCatching { EcuProfiles.dumpReset(ctx, ecmId) }
+    }
+
     /** Save all learned profiles to Downloads/MotorBoy so they can be sent to the repository. */
     @JavascriptInterface
     fun profileExport(): String = runCatching {
@@ -81,8 +96,7 @@ class NativeBridge(
             try {
                 val c = Ecu.open(path, 6000, 60_000)
                 if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
-                val fileName = safe.removeSuffix(".bin") + "_" + stamp + ".bin"
+                val fileName = if (safe.endsWith(".bin")) safe else "$safe.bin"  // name is set by the caller (dump naming rule)
                 val where = save(fileName) { out -> c.inputStream.use { it.copyTo(out) } }
                 c.disconnect()
                 runUi { Toast.makeText(ctx, "บันทึกแล้ว: $where", Toast.LENGTH_LONG).show() }
