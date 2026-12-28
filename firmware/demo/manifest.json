@@ -1,14 +1,25 @@
 {
-  "version": "demo-0.1.7",
+  "version": "demo-0.1.8",
   "firmware": {
-    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.7/firmware.bin",
-    "sha256": "a6204cba4886d53b31e013f4210320385d10572375f78242bc2a7f89c9e99427"
+    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.8/firmware.bin",
+    "sha256": "ffc9958952f35ec9afe12abfd90d8c35e2816ad28213d45b278fa3a85080ec60"
   },
   "filesystem": {
-    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.7/littlefs.bin",
-    "sha256": "6e9e25d049f9e69ade6f61265ce6006cbbc215ec104ac322ee8579cb3e74cc1a"
+    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.8/littlefs.bin",
+    "sha256": "338adae1eb4c89e559bbd441f773764c5329b76e7ea40c5e565f0a0dd142420b"
   },
   "releases": [
+    {
+      "version": "demo-0.1.8",
+      "firmware": {
+        "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.8/firmware.bin",
+        "sha256": "ffc9958952f35ec9afe12abfd90d8c35e2816ad28213d45b278fa3a85080ec60"
+      },
+      "filesystem": {
+        "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b9b5cd12-esp-tools-ecu/firmware/demo/releases/demo-0.1.8/littlefs.bin",
+        "sha256": "338adae1eb4c89e559bbd441f773764c5329b76e7ea40c5e565f0a0dd142420b"
+      }
+    },
     {
       "version": "demo-0.1.7",
       "firmware": {
