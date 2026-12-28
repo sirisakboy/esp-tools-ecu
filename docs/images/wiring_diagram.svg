@@ -101,5 +101,5 @@
     </g>
   </g>
 
-  <text x="20" y="566" font-size="13" fill="#444">หมายเหตุ: ไม่มีจุดต่อ = ไม่เชื่อมกัน | F1 = 1A slow-blow | D1 = SMBJ18A (unidirectional, standoff 18 V, clamp 29.2 V) อยู่หลังฟิวส์ | ออปโต้ยังไม่ตัดสินใจ ไม่ได้วาดในภาพนี้</text>
+  <text x="20" y="566" font-size="13" fill="#444">หมายเหตุ: ไม่มีจุดต่อ = ไม่เชื่อมกัน | F1 = 1A slow-blow | D1 = SMBJ18A (unidirectional, standoff 18 V, clamp 29.2 V) อยู่หลังฟิวส์ | ไม่ใช้ออปโต้ในวงจรนี้</text>
 </svg>
