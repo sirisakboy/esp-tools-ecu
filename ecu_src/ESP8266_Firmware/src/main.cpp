@@ -1,6 +1,7 @@
 // MotorBoy ECU Ecosystem - ESP8266 firmware
 // Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
 #include <Arduino.h>
+#include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <LittleFS.h>
@@ -26,6 +27,17 @@ void (*FlashJob::hook)() = nullptr;
 bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
+
+// Demo build (-D MB_DEMO): see demoPoll() and the MB_DEMO blocks below.
+static const char* const DEMO_MSG = "โหมดจำลอง (DEMO): ไม่รองรับการอ่าน/เขียน ECU จริง";
+static bool demoBuild() {
+#ifdef MB_DEMO
+  return true;
+#else
+  return false;
+#endif
+}
+
 static bool liveOn = false;
 static uint8_t ecuId[16];
 static size_t ecuIdLen = 0;
@@ -154,6 +166,7 @@ static void handleStatic() {
 static void apiStatus() {
   DynamicJsonDocument d(1024);
   d["ver"] = MOTORBOY_VERSION;
+  d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
   d["heap"] = ESP.getFreeHeap();
   d["now"] = millis();
@@ -210,7 +223,11 @@ static void apiLive() {
 static void apiConnect() {
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   liveOn = false;
+#ifdef MB_DEMO
+  ecuConnected = true;
+#else
   ecuConnected = kline.initEcu(ecuId, ecuIdLen);
+#endif
   if (!ecuConnected) return sendErr(503, "ECU ไม่ตอบรับ ตรวจสายและสวิตช์กุญแจ");
   failStreak = 0;
   liveOn = true;
@@ -223,6 +240,9 @@ static void apiLiveMode() {
 }
 
 static void apiDtc() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[64];
@@ -246,6 +266,9 @@ static void apiDtc() {
 }
 
 static void apiDtcClear() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[16];
@@ -282,6 +305,9 @@ static void apiChecksum() {
 }
 
 static void apiDumpStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   liveOn = false;
@@ -290,6 +316,9 @@ static void apiDumpStart() {
 }
 
 static void apiFlashStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   bool rec = server.arg("recovery") == "1";
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -430,11 +459,32 @@ static void otaData() {
 }
 
 // ------------------------------------------------------------------ live polling
+// Demo build (-D MB_DEMO): no K-Line. Values sweep slowly so the UI and the app can be
+// checked end to end (setup, live data, OTA) without a car. Flash/DTC are refused.
+#ifdef MB_DEMO
+static void demoPoll() {
+  float ph = (millis() % 20000) / 20000.0f * 6.2831853f;
+  float s = sinf(ph);
+  liveData.val[live::RPM] = 1500.0f + 900.0f * s;
+  liveData.val[live::TPS] = 15.0f + 10.0f * (s + 1.0f) / 2.0f;
+  liveData.val[live::BAT] = 13.9f + 0.2f * sinf(ph * 3.0f);
+  liveData.val[live::ECT] = 88.0f + 4.0f * s;
+  liveData.val[live::O2] = 0.45f + 0.4f * s;
+  liveData.val[live::IGN] = 14.0f + 6.0f * s;
+  liveData.val[live::INJ] = 2.5f + 1.0f * s;
+  for (int i = 0; i < live::N; i++) liveData.has[i] = true;
+}
+#endif
+
 static void livePoll() {
   if (!ecuConnected || !liveOn) return;
   uint32_t now = millis();
   if (now - lastPoll < 110) return;
   lastPoll = now;
+#ifdef MB_DEMO
+  demoPoll();
+  return;
+#endif
   uint8_t tbl = (pollTurn++ & 1) ? cfg::TABLE_O2_IGN : cfg::TABLE_ENGINE;
   uint8_t buf[96];
   size_t n = 0;

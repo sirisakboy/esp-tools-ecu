@@ -118,9 +118,16 @@ inline String normalizeCode(const String& in) {
   return out;
 }
 
+#ifdef MB_DEMO
+// Demo build only: a fixed, public setup code and no setup.json, so a demo board can be
+// provisioned after a plain USB flash. Never used by a real firmware.
+static const char* kDemoCode = "DEMO2026";
+inline bool setupPending() { return !ready; }
+#else
 inline bool setupPending() { return LittleFS.exists(kSetupFile); }
+#endif
 
-inline bool codeMatches(const String& entered) {
+inline bool codeMatchesFile(const String& entered) {
   File f = LittleFS.open(kSetupFile, "r");
   if (!f) return false;
   String body = f.readString();
@@ -137,6 +144,14 @@ inline bool codeMatches(const String& entered) {
   uint8_t d = 0;
   for (size_t i = 0; i < want.length(); i++) d |= (uint8_t)(want[i] ^ got[i]);
   return d == 0;
+}
+
+inline bool codeMatches(const String& entered) {
+#ifdef MB_DEMO
+  return normalizeCode(entered) == kDemoCode;
+#else
+  return codeMatchesFile(entered);
+#endif
 }
 
 }  // namespace prov

@@ -155,6 +155,8 @@ org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
 android.useAndroidX=true
 kotlin.code.style=official
 android.nonTransitiveRClass=true
+# OTA manifest for the demo firmware (published by CI into firmware/demo/). Empty = OTA disabled.
+MB_OTA_URL=https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/96630e74-esp-tools-ecu/firmware/demo/manifest.json
 ''',
     'Android_App_Kotlin/gradlew': r'''#!/bin/sh
 
@@ -1574,6 +1576,17 @@ build_flags =
 
 [env:nodemcuv2]
 board = nodemcuv2
+
+; Demo firmware for bench / app / OTA tests (no K-Line). Setup code: DEMO2026.
+; Bump MOTORBOY_VERSION whenever this env changes: the app skips a manifest with an unchanged version.
+[env:nodemcuv2_demo]
+board = nodemcuv2
+build_flags =
+    -D MB_DEMO=1
+    -D MOTORBOY_VERSION=\"demo-0.1.0\"
+    -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
+    -Wall
+    -Wno-unused-variable
 
 [env:d1_mini]
 board = d1_mini
@@ -3502,9 +3515,16 @@ inline String normalizeCode(const String& in) {
   return out;
 }
 
+#ifdef MB_DEMO
+// Demo build only: a fixed, public setup code and no setup.json, so a demo board can be
+// provisioned after a plain USB flash. Never used by a real firmware.
+static const char* kDemoCode = "DEMO2026";
+inline bool setupPending() { return !ready; }
+#else
 inline bool setupPending() { return LittleFS.exists(kSetupFile); }
+#endif
 
-inline bool codeMatches(const String& entered) {
+inline bool codeMatchesFile(const String& entered) {
   File f = LittleFS.open(kSetupFile, "r");
   if (!f) return false;
   String body = f.readString();
@@ -3523,11 +3543,20 @@ inline bool codeMatches(const String& entered) {
   return d == 0;
 }
 
+inline bool codeMatches(const String& entered) {
+#ifdef MB_DEMO
+  return normalizeCode(entered) == kDemoCode;
+#else
+  return codeMatchesFile(entered);
+#endif
+}
+
 }  // namespace prov
 ''',
     'ESP8266_Firmware/src/main.cpp': r'''// MotorBoy ECU Ecosystem - ESP8266 firmware
 // Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
 #include <Arduino.h>
+#include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <LittleFS.h>
@@ -3553,6 +3582,17 @@ void (*FlashJob::hook)() = nullptr;
 bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
+
+// Demo build (-D MB_DEMO): see demoPoll() and the MB_DEMO blocks below.
+static const char* const DEMO_MSG = "โหมดจำลอง (DEMO): ไม่รองรับการอ่าน/เขียน ECU จริง";
+static bool demoBuild() {
+#ifdef MB_DEMO
+  return true;
+#else
+  return false;
+#endif
+}
+
 static bool liveOn = false;
 static uint8_t ecuId[16];
 static size_t ecuIdLen = 0;
@@ -3681,6 +3721,7 @@ static void handleStatic() {
 static void apiStatus() {
   DynamicJsonDocument d(1024);
   d["ver"] = MOTORBOY_VERSION;
+  d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
   d["heap"] = ESP.getFreeHeap();
   d["now"] = millis();
@@ -3737,7 +3778,11 @@ static void apiLive() {
 static void apiConnect() {
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   liveOn = false;
+#ifdef MB_DEMO
+  ecuConnected = true;
+#else
   ecuConnected = kline.initEcu(ecuId, ecuIdLen);
+#endif
   if (!ecuConnected) return sendErr(503, "ECU ไม่ตอบรับ ตรวจสายและสวิตช์กุญแจ");
   failStreak = 0;
   liveOn = true;
@@ -3750,6 +3795,9 @@ static void apiLiveMode() {
 }
 
 static void apiDtc() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[64];
@@ -3773,6 +3821,9 @@ static void apiDtc() {
 }
 
 static void apiDtcClear() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   uint8_t out[16];
@@ -3809,6 +3860,9 @@ static void apiChecksum() {
 }
 
 static void apiDumpStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   if (!ecuConnected) return sendErr(503, "ยังไม่ได้เชื่อมต่อ ECU");
   liveOn = false;
@@ -3817,6 +3871,9 @@ static void apiDumpStart() {
 }
 
 static void apiFlashStart() {
+#ifdef MB_DEMO
+  return sendErr(501, DEMO_MSG);
+#endif
   String err;
   bool rec = server.arg("recovery") == "1";
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -3957,11 +4014,32 @@ static void otaData() {
 }
 
 // ------------------------------------------------------------------ live polling
+// Demo build (-D MB_DEMO): no K-Line. Values sweep slowly so the UI and the app can be
+// checked end to end (setup, live data, OTA) without a car. Flash/DTC are refused.
+#ifdef MB_DEMO
+static void demoPoll() {
+  float ph = (millis() % 20000) / 20000.0f * 6.2831853f;
+  float s = sinf(ph);
+  liveData.val[live::RPM] = 1500.0f + 900.0f * s;
+  liveData.val[live::TPS] = 15.0f + 10.0f * (s + 1.0f) / 2.0f;
+  liveData.val[live::BAT] = 13.9f + 0.2f * sinf(ph * 3.0f);
+  liveData.val[live::ECT] = 88.0f + 4.0f * s;
+  liveData.val[live::O2] = 0.45f + 0.4f * s;
+  liveData.val[live::IGN] = 14.0f + 6.0f * s;
+  liveData.val[live::INJ] = 2.5f + 1.0f * s;
+  for (int i = 0; i < live::N; i++) liveData.has[i] = true;
+}
+#endif
+
 static void livePoll() {
   if (!ecuConnected || !liveOn) return;
   uint32_t now = millis();
   if (now - lastPoll < 110) return;
   lastPoll = now;
+#ifdef MB_DEMO
+  demoPoll();
+  return;
+#endif
   uint8_t tbl = (pollTurn++ & 1) ? cfg::TABLE_O2_IGN : cfg::TABLE_ENGINE;
   uint8_t buf[96];
   size_t n = 0;
@@ -5118,6 +5196,79 @@ def main():
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(mf, f, indent=2)
     print("wrote", a.out)
+
+
+if __name__ == "__main__":
+    main()
+''',
+    'tools/publish_demo.py': r'''#!/usr/bin/env python3
+"""Publish the demo firmware into the repository for OTA tests with the MotorBoy app.
+
+Reads MOTORBOY_VERSION from the [env:nodemcuv2_demo] section of platformio.ini, copies
+.pio/build/nodemcuv2_demo/{firmware.bin,littlefs.bin} into firmware/demo/ and writes
+firmware/demo/manifest.json (via make_ota_manifest.py). The app downloads that manifest
+from the raw GitHub URL in gradle.properties (MB_OTA_URL).
+
+Refuses to change a binary while the version stays the same: the app skips a manifest
+whose version it already has, so the change would never reach the phone.
+
+    python3 tools/publish_demo.py --base-url https://raw.githubusercontent.com/OWNER/REPO/BRANCH/firmware/demo
+"""
+import argparse
+import filecmp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+FW = os.path.join(ROOT, "ecu_src", "ESP8266_Firmware")
+BUILD = os.path.join(FW, ".pio", "build", "nodemcuv2_demo")
+OUT = os.path.join(ROOT, "firmware", "demo")
+
+
+def demo_version():
+    txt = open(os.path.join(FW, "platformio.ini"), encoding="utf-8").read()
+    sec = re.search(r"^\[env:nodemcuv2_demo\]([\s\S]*?)(?=^\[|\Z)", txt, re.M)
+    if not sec:
+        sys.exit("platformio.ini has no [env:nodemcuv2_demo]")
+    m = re.search(r'MOTORBOY_VERSION=\\"([^\\"]+)\\"', sec.group(1))
+    if not m:
+        sys.exit("MOTORBOY_VERSION not found in [env:nodemcuv2_demo]")
+    return m.group(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base-url", required=True)
+    a = ap.parse_args()
+
+    fw_bin = os.path.join(BUILD, "firmware.bin")
+    fs_bin = os.path.join(BUILD, "littlefs.bin")
+    for p in (fw_bin, fs_bin):
+        if not os.path.isfile(p):
+            sys.exit("missing build output: %s (run pio first)" % p)
+
+    version = demo_version()
+    manifest = os.path.join(OUT, "manifest.json")
+    if os.path.isfile(manifest):
+        old = json.load(open(manifest, encoding="utf-8"))
+        old_bin = os.path.join(OUT, "firmware.bin")
+        if old.get("version") == version and os.path.isfile(old_bin) and not filecmp.cmp(old_bin, fw_bin, shallow=False):
+            sys.exit("firmware changed but version is still %s: bump MOTORBOY_VERSION in platformio.ini" % version)
+
+    os.makedirs(OUT, exist_ok=True)
+    shutil.copy2(fw_bin, os.path.join(OUT, "firmware.bin"))
+    shutil.copy2(fs_bin, os.path.join(OUT, "littlefs.bin"))
+    tool = os.path.join(HERE, "make_ota_manifest.py")
+    subprocess.run([sys.executable, tool, "--version", version, "--base-url", a.base_url,
+                    "--firmware", os.path.join(OUT, "firmware.bin"),
+                    "--filesystem", os.path.join(OUT, "littlefs.bin"),
+                    "--out", manifest], check=True)
+    print("published demo firmware %s to firmware/demo/" % version)
 
 
 if __name__ == "__main__":
