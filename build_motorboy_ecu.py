@@ -2000,7 +2000,7 @@ board = nodemcuv2
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.6\"
+    -D MOTORBOY_VERSION=\"demo-0.1.7\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -6433,8 +6433,12 @@ deleted from the working tree on every publish; the CI commit step (git add firm
 then removes them from the repository. The manifest lists the kept versions so the app can
 also install an older one (downgrade) or roll back after an upgrade.
 
-Refuses to change a binary while the version stays the same: the app skips a manifest
-whose version it already has, so the change would never reach the phone.
+Guard: the app skips a manifest whose version it already has, so a change under the same
+version would never reach the phone. The guard compares a SOURCE fingerprint (firmware src,
+include, data and platformio.ini without the version line), not the compiled binary: the
+binary is not guaranteed to be byte-identical between CI runs, so a binary compare refused
+rebuilds of unchanged source. Same version + same source = nothing to publish (exit 0).
+Same version + changed source = refuse until MOTORBOY_VERSION is bumped.
 
     python3 tools/publish_demo.py --base-url https://raw.githubusercontent.com/OWNER/REPO/BRANCH/firmware/demo
 """
@@ -6467,6 +6471,27 @@ def demo_version():
     if not m:
         sys.exit("MOTORBOY_VERSION not found in [env:nodemcuv2_demo]")
     return m.group(1)
+
+
+def source_fingerprint():
+    """sha256 over the firmware inputs that affect the sketch and the LittleFS image."""
+    h = hashlib.sha256()
+    for sub in ("src", "include", "data", "lib"):
+        base = os.path.join(FW, sub)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for name in sorted(filenames):
+                p = os.path.join(dirpath, name)
+                h.update(os.path.relpath(p, FW).replace(os.sep, "/").encode("utf-8") + b"\0")
+                with open(p, "rb") as f:
+                    h.update(f.read())
+                h.update(b"\0")
+    ini = open(os.path.join(FW, "platformio.ini"), encoding="utf-8").read()
+    ini = "\n".join(l for l in ini.split("\n") if "MOTORBOY_VERSION" not in l)  # version bumps do not change the source
+    h.update(b"platformio.ini\0" + ini.encode("utf-8"))
+    return h.hexdigest()
 
 
 def sha256(path):
@@ -6537,14 +6562,25 @@ def main():
     legacy = legacy_layout()
     history = load_history()
     cur_dir = os.path.join(RELEASES, version)
-    # Both images (sketch and LittleFS UI) are checked: a UI change alone must also bump the version.
-    known = {"firmware.bin": os.path.join(cur_dir, "firmware.bin"), "littlefs.bin": os.path.join(cur_dir, "littlefs.bin")}
-    if legacy and legacy[0] == version:
-        known = {"firmware.bin": legacy[1], "littlefs.bin": legacy[2]}
-    new = {"firmware.bin": fw_bin, "littlefs.bin": fs_bin}
-    for name in new:
-        if os.path.isfile(known[name]) and not filecmp.cmp(known[name], new[name], shallow=False):
-            sys.exit("%s changed but version is still %s: bump MOTORBOY_VERSION in platformio.ini" % (name, version))
+    fp = source_fingerprint()
+    entry = next((h for h in history if h["version"] == version), None)
+    if entry is None and legacy and legacy[0] == version:
+        entry = {"version": version, "published": None}
+    if entry is not None:
+        if "source" in entry:
+            if entry["source"] != fp:
+                sys.exit("firmware source changed but version is still %s: bump MOTORBOY_VERSION in platformio.ini" % version)
+            print("demo firmware %s already published from the same source; nothing to do" % version)
+            return
+        # Release published before the source fingerprint existed: compare the stored images.
+        stored = {"firmware.bin": os.path.join(cur_dir, "firmware.bin"), "littlefs.bin": os.path.join(cur_dir, "littlefs.bin")}
+        if legacy and legacy[0] == version:
+            stored = {"firmware.bin": legacy[1], "littlefs.bin": legacy[2]}
+        for name, new_path in (("firmware.bin", fw_bin), ("littlefs.bin", fs_bin)):
+            if os.path.isfile(stored[name]) and not filecmp.cmp(stored[name], new_path, shallow=False):
+                sys.exit("%s changed but version is still %s (release has no source fingerprint): bump MOTORBOY_VERSION" % (name, version))
+        print("demo firmware %s matches the stored images; nothing to do" % version)
+        return
 
     if legacy:
         history = adopt_legacy(*legacy)
@@ -6555,7 +6591,7 @@ def main():
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     history = [h for h in history if h["version"] != version]
-    history.insert(0, {"version": version, "published": now})
+    history.insert(0, {"version": version, "published": now, "source": fp})
 
     keep = history[:KEEP_RELEASES]
     drop = history[KEEP_RELEASES:]
