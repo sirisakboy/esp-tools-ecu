@@ -1,9 +1,11 @@
 // MotorBoy ECU Ecosystem - ESP8266 firmware
-// Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
+// Home Wi-Fi station + UDP discovery + app-exclusive HTTP API + Honda K-Line + Flash engine + OTA.
+// Like a smart-home device: first setup uses a temporary "MB-SETUP" AP; after that the box joins the router.
 #include <Arduino.h>
 #include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <WiFiUdp.h>
 #include <LittleFS.h>
 #include <Updater.h>
 #include <ArduinoJson.h>
@@ -498,17 +500,39 @@ static void livePoll() {
 }
 
 // ------------------------------------------------------------------ setup / loop
-// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
-// with the per-device SSID and password.
+// Before setup: open "MB-SETUP" AP (only /api/setup works). After setup: station on the home
+// router (SSID/password given in the app). The box has no AP afterwards; it reconnects by itself.
 static void setupWifi() {
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
   if (prov::ready) {
-    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(prov::cur.ssid.c_str(), prov::cur.pass.c_str());
   } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
     WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
   }
+}
+
+// ------------------------------------------------------------------ UDP discovery (no token)
+// The app broadcasts "MOTORBOY?" on the home LAN; the box answers "MOTORBOY {json}" with its
+// name, version, setup state and IP. No secret is sent here.
+static WiFiUDP disco;
+static const uint16_t DISCO_PORT = 47808;
+
+static void discoveryPoll() {
+  int n = disco.parsePacket();
+  if (n <= 0) return;
+  char buf[24] = {0};
+  disco.read(buf, n < 23 ? n : 23);
+  if (strncmp(buf, "MOTORBOY?", 9) != 0) return;
+  String reply = String("MOTORBOY {\"name\":\"MotorBoy\",\"ver\":\"") + MOTORBOY_VERSION +
+                 "\",\"provisioned\":" + (prov::ready ? "true" : "false") +
+                 ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+  disco.beginPacket(disco.remoteIP(), disco.remotePort());
+  disco.write(reinterpret_cast<const uint8_t*>(reply.c_str()), reply.length());
+  disco.endPacket();
 }
 
 // ------------------------------------------------------------------ first-time setup (no token yet)
@@ -525,20 +549,26 @@ static void apiSetup() {
   if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
   if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
   if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
-  StaticJsonDocument<256> in;
-  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  StaticJsonDocument<384> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code") ||
+      !in.containsKey("wifiSsid") || !in.containsKey("wifiPass")) {
+    return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  }
   String code = in["code"].as<String>();
   if (!prov::codeMatches(code)) {
     setupFails++;
     return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
   }
-  prov::Secrets s = prov::generate();
+  prov::Secrets s;
+  s.ssid = in["wifiSsid"].as<String>();
+  s.pass = in["wifiPass"].as<String>();
+  s.token = prov::newToken();
+  if (s.ssid.length() == 0 || s.ssid.length() > 32) return sendErr(400, "ชื่อ Wi-Fi ไม่ถูกต้อง");
+  if (s.pass.length() < 8 || s.pass.length() > 63) return sendErr(400, "รหัส Wi-Fi ต้องมี 8-63 ตัวอักษร");
   if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
   LittleFS.remove(prov::kSetupFile);
-  DynamicJsonDocument d(384);
+  DynamicJsonDocument d(128);  // the Wi-Fi password is never echoed back
   d["ok"] = true;
-  d["ssid"] = s.ssid;
-  d["pass"] = s.pass;
   d["token"] = s.token;
   sendJson(d);
   rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
@@ -554,6 +584,7 @@ void setup() {
   prov::loadSecrets();
   liveData.load();
   setupWifi();
+  disco.begin(DISCO_PORT);
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
@@ -583,6 +614,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  discoveryPoll();
   job.step();
   if (!job.busy()) livePoll();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {

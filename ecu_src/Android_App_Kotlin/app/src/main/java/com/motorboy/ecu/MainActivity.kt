@@ -27,6 +27,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -42,9 +43,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spinner: ProgressBar
     private lateinit var retry: Button
 
-    private lateinit var wifi: WifiConnector
     private lateinit var ota: OtaManager
-    private lateinit var setupPanel: LinearLayout
+    private lateinit var setupView: ScrollView
+    private lateinit var ssidInput: EditText
+    private lateinit var wifiPassInput: EditText
     private lateinit var setupStatus: TextView
     private lateinit var codeInput: EditText
     private lateinit var setupBtn: Button
@@ -148,16 +150,24 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             gravity = Gravity.CENTER; textSize = 20f
         }
+        ssidInput = EditText(this).apply {
+            hint = "ชื่อ Wi-Fi บ้าน (SSID)"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE); textSize = 18f
+        }
+        wifiPassInput = EditText(this).apply {
+            hint = "รหัส Wi-Fi บ้าน (8 ตัวขึ้นไป)"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE); textSize = 18f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
         setupBtn = Button(this).apply {
             text = "ตั้งค่ากล่อง"
             setOnClickListener { runSetup() }
         }
-        setupPanel = LinearLayout(this).apply {
+        val setupPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#0A0A12"))
             setPadding(48, 48, 48, 48)
-            visibility = View.GONE
             addView(TextView(this@MainActivity).apply {
                 text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
                 setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
@@ -165,9 +175,16 @@ class MainActivity : AppCompatActivity() {
             })
             addView(setupStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
             addView(codeInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 24 })
+            addView(ssidInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
+            addView(wifiPassInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 8 })
             addView(setupBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 24 })
         }
-        root.addView(setupPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setupView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0A12"))
+            visibility = View.GONE
+            addView(setupPanel)
+        }
+        root.addView(setupView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
         ContextCompat.registerReceiver(this, batteryRx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -194,6 +211,7 @@ class MainActivity : AppCompatActivity() {
         if (missing.isEmpty()) startWifi() else permissions.launch(missing.toTypedArray())
     }
 
+    /** Router mode: the box is on the home Wi-Fi, so the normal network is used (no binding). */
     private fun startWifi() {
         val c = CredentialStore.load(this)
         if (c == null) {
@@ -201,13 +219,32 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Ecu.token = c.token
-        wifi = WifiConnector(this, c.ssid, c.pass)
-        wifi.connect { state, detail ->
-            when (state) {
-                WifiConnector.State.CONNECTING -> status.text = getString(R.string.connecting)
-                WifiConnector.State.CONNECTED -> onConnected()
-                WifiConnector.State.LOST -> if (!pageLoaded) showFailure(getString(R.string.failed) + " ($detail)")
-                WifiConnector.State.FAILED -> showFailure(getString(R.string.failed) + " ($detail)")
+        Ecu.network = null
+        findBox()
+    }
+
+    /**
+     * Looks for the box on the home LAN (UDP discovery). Retries until [untilMs], so the user
+     * has time to switch the phone back to the home Wi-Fi after setup.
+     */
+    private fun findBox(untilMs: Long = System.currentTimeMillis() + 30_000L) {
+        overlay.visibility = View.VISIBLE
+        spinner.visibility = View.VISIBLE
+        retry.visibility = View.GONE
+        status.text = getString(R.string.connecting)
+        thread(name = "mb-discover") {
+            val found = runCatching { Discovery.find(3000) }.getOrNull()
+            runOnUiThread {
+                when {
+                    found != null && !found.provisioned -> showSetup()
+                    found != null -> {
+                        Ecu.host = found.ip
+                        onConnected()
+                    }
+                    System.currentTimeMillis() < untilMs -> findBox(untilMs)
+                    else -> showFailure(getString(R.string.failed) +
+                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้ ตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่อง และกล่องเปิดอยู่")
+                }
             }
         }
     }
@@ -216,7 +253,7 @@ class MainActivity : AppCompatActivity() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
         if (!pageLoaded) {
-            web.loadUrl(Ecu.BASE + "/", mapOf(Ecu.HEADER to Ecu.token))
+            web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
         } else {
             web.reload()
         }
@@ -225,9 +262,14 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ first-time setup
     private fun showSetup() {
         overlay.visibility = View.GONE
-        setupPanel.visibility = View.VISIBLE
+        setupView.visibility = View.VISIBLE
         setupBtn.isEnabled = true
-        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)\n\nก่อนกดตั้งค่า: ปิดข้อมูลมือถือ (4G) ชั่วคราว และให้ Wi-Fi เชื่อม MB-SETUP อยู่\n\nถ้าเชื่อมไม่ได้อัตโนมัติ: เปิด Wi-Fi ของมือถือ เลือก MB-SETUP แล้วกลับมากดตั้งค่า"
+        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\n" +
+            "1) เปิดข้อมูลมือถือ ปิดไว้ แล้วให้ Wi-Fi เชื่อม MB-SETUP\n" +
+            "2) กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n" +
+            "3) กรอกชื่อและรหัส Wi-Fi บ้าน (กล่องจะไปเชื่อมเราเตอร์นี้)\n" +
+            "4) กดตั้งค่า แล้วเปลี่ยนมือถือกลับไป Wi-Fi บ้าน\n\n" +
+            "ถ้าเชื่อม MB-SETUP ไม่ได้อัตโนมัติ: เลือก MB-SETUP ในการตั้งค่า Wi-Fi ของมือถือ แล้วกลับมากดตั้งค่า"
     }
 
     private fun setupFailed(msg: String) {
@@ -236,11 +278,15 @@ class MainActivity : AppCompatActivity() {
         setupStatus.text = "ตั้งค่าไม่สำเร็จ: $msg"
     }
 
-    /** Joins the open MB-SETUP AP, sends the one-time code, stores the issued secrets. */
+    /** Joins the open MB-SETUP AP, sends the one-time code and the home Wi-Fi name/password. */
     private fun runSetup() {
         if (setupBusy) return
         val code = codeInput.text.toString().trim()
+        val ssid = ssidInput.text.toString().trim()
+        val wpass = wifiPassInput.text.toString()
         if (code.length < 6) { setupStatus.text = "รหัสสั้นเกินไป"; return }
+        if (ssid.isEmpty() || ssid.length > 32) { setupStatus.text = "กรอกชื่อ Wi-Fi บ้านให้ถูกต้อง"; return }
+        if (wpass.length < 8 || wpass.length > 63) { setupStatus.text = "รหัส Wi-Fi บ้านต้องมี 8-63 ตัวอักษร"; return }
         setupBusy = true
         setupBtn.isEnabled = false
         setupStatus.text = "กำลังเชื่อมต่อ MB-SETUP..."
@@ -248,35 +294,45 @@ class MainActivity : AppCompatActivity() {
         setupNet.connect { state, detail ->
             when (state) {
                 WifiConnector.State.CONNECTING -> Unit
-                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, setupNet) }
+                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, ssid, wpass, setupNet) }
                 WifiConnector.State.LOST, WifiConnector.State.FAILED -> if (setupBusy) setupFailed("เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)")
             }
         }
     }
 
-    private fun postSetup(code: String, net: WifiConnector) {
+    private fun postSetup(code: String, ssid: String, wpass: String, net: WifiConnector) {
         try {
+            Ecu.host = Ecu.SETUP_HOST
             val c = Ecu.open("/api/setup", 6000, 15000)
             c.requestMethod = "POST"
             c.doOutput = true
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray(Charsets.UTF_8)) }
+            val body = JSONObject().put("code", code).put("wifiSsid", ssid).put("wifiPass", wpass)
+            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val http = c.responseCode
-            val body = (if (http in 200..299) c.inputStream else c.errorStream)
+            val resp = (if (http in 200..299) c.inputStream else c.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             c.disconnect()
-            val j = JSONObject(body)
+            val j = JSONObject(resp)
             if (http != 200 || !j.optBoolean("ok", false)) {
-                runOnUiThread { setupFailed(j.optString("error", "HTTP $http")) }
+                runOnUiThread { net.disconnect(); setupFailed(j.optString("error", "HTTP $http")) }
                 return
             }
-            CredentialStore.save(this, Credentials(j.getString("ssid"), j.getString("pass"), j.getString("token")))
+            val token = j.getString("token")
+            CredentialStore.save(this, Credentials(token))
+            Ecu.token = token
             runOnUiThread {
                 setupBusy = false
                 net.disconnect()
-                setupPanel.visibility = View.GONE
+                setupView.visibility = View.GONE
                 codeInput.setText("")
-                begin()  // the ECU restarts with the new Wi-Fi; the normal connect flow takes over
+                wifiPassInput.setText("")
+                // The box restarts and joins the home router. The phone must go back to the home Wi-Fi.
+                overlay.visibility = View.VISIBLE
+                spinner.visibility = View.VISIBLE
+                retry.visibility = View.GONE
+                status.text = "ตั้งค่าเสร็จแล้ว กล่องกำลังเชื่อม Wi-Fi บ้าน\nเปลี่ยนมือถือกลับไป Wi-Fi บ้าน แล้วรอสักครู่"
+                findBox(System.currentTimeMillis() + 90_000L)
             }
         } catch (e: Exception) {
             runOnUiThread { net.disconnect(); setupFailed(e.message ?: "ผิดพลาด") }
@@ -312,7 +368,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
-        if (::wifi.isInitialized) wifi.disconnect()
         web.destroy()
         super.onDestroy()
     }

@@ -22,7 +22,7 @@ class SecureWebViewClient(
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url
-        if (uri.host != Ecu.HOST) return reply(403, "Blocked", "blocked")
+        if (!Ecu.isEcuHost(uri.host)) return reply(403, "Blocked", "blocked")
         // Non-GET requests (fetch POST/upload) are not interceptable; the page JS adds the header itself.
         if (!request.method.equals("GET", ignoreCase = true)) return null
         return try {
@@ -44,7 +44,7 @@ class SecureWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        request.url.host != Ecu.HOST
+        !Ecu.isEcuHost(request.url.host)
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onPage(true)
     override fun onPageFinished(view: WebView, url: String?) = onPage(false)

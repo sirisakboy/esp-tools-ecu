@@ -23,7 +23,7 @@ import androidx.core.content.ContextCompat
  * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * The password comes from [CredentialStore] (per device). An empty [pass] means an open
+ * The setup password is typed by the user during setup (MB-SETUP only); no stored password. An empty [pass] means an open
  * network, which is used only for the one-time setup AP ("MB-SETUP").
  */
 class WifiConnector(

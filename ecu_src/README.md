@@ -4,15 +4,16 @@
 
 | โฟลเดอร์ | หน้าที่ |
 |---|---|
-| `ESP8266_Firmware/` | PlatformIO (C++ / LittleFS 4M2M) — K-Line ISO 9141-2, Flash engine, Hidden-SSID AP, OTA |
+| `ESP8266_Firmware/` | PlatformIO (C++ / LittleFS 4M2M) — K-Line ISO 9141-2, Flash engine, Wi-Fi station (เราเตอร์บ้าน) + UDP discovery, OTA |
 | `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
 **ไม่มีค่าลับใน firmware หรือ APK**
 * `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
-* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
-* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
-* แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
+* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้พร้อมชื่อ/รหัส Wi-Fi บ้าน ไปที่ `POST /api/setup` ({"code","wifiSsid","wifiPass"})
+* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
+* ค้นหากล่องบน LAN: แอป broadcast `MOTORBOY?` UDP พอร์ต 47808 กล่องตอบ `MOTORBOY {json}` (ชื่อ เวอร์ชัน สถานะตั้งค่า IP) ไม่มีความลับในข้อความนี้
+* แอปเก็บ Token ไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`) รหัส Wi-Fi บ้านไม่ถูกเก็บในแอป
 
 ## 1) ฮาร์ดแวร์
 
@@ -42,7 +43,8 @@ pio run -t upload          # เฟิร์มแวร์
 pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 ```
 
-* Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
+* Wi-Fi (หลังตั้งค่า): station เข้าเราเตอร์บ้าน (2.4 GHz เท่านั้น, ESP8266) IP ได้จาก DHCP ของเราเตอร์
+* Wi-Fi (ตอนตั้งค่า): AP เปิด `MB-SETUP` ช่อง 6, IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
   มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
 * ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)

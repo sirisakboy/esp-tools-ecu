@@ -2,11 +2,11 @@ package com.motorboy.ecu
 
 import android.content.Context
 
-/** Per-device secrets issued by the ECU during first-time setup. */
-data class Credentials(val ssid: String, val pass: String, val token: String)
+/** App token issued by the box during first-time setup. The Wi-Fi password stays on the box. */
+data class Credentials(val token: String)
 
 /**
- * Stores the device secrets in this app's private preferences (not in the APK, not in the repo).
+ * Stores the token in this app's private preferences (not in the APK, not in the repo).
  * android:allowBackup="false" in the manifest keeps the token out of cloud backups.
  */
 object CredentialStore {
@@ -14,17 +14,13 @@ object CredentialStore {
 
     fun load(ctx: Context): Credentials? {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val ssid = p.getString("ssid", null) ?: return null
-        val pass = p.getString("pass", null) ?: return null
         val token = p.getString("token", null) ?: return null
-        if (ssid.isEmpty() || pass.length < 8 || token.length < 32) return null
-        return Credentials(ssid, pass, token)
+        if (token.length < 32) return null
+        return Credentials(token)
     }
 
     fun save(ctx: Context, c: Credentials) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("ssid", c.ssid)
-            .putString("pass", c.pass)
             .putString("token", c.token)
             .commit()
     }

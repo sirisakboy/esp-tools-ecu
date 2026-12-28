@@ -47,15 +47,16 @@ FILES = {
 
 | โฟลเดอร์ | หน้าที่ |
 |---|---|
-| `ESP8266_Firmware/` | PlatformIO (C++ / LittleFS 4M2M) — K-Line ISO 9141-2, Flash engine, Hidden-SSID AP, OTA |
+| `ESP8266_Firmware/` | PlatformIO (C++ / LittleFS 4M2M) — K-Line ISO 9141-2, Flash engine, Wi-Fi station (เราเตอร์บ้าน) + UDP discovery, OTA |
 | `Android_App_Kotlin/` | แอป Native (minSdk 26) — เชื่อม Wi-Fi อัตโนมัติ, WebView เฉพาะแอป, Dual-OTA |
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
 **ไม่มีค่าลับใน firmware หรือ APK**
 * `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
-* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
-* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
-* แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
+* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้พร้อมชื่อ/รหัส Wi-Fi บ้าน ไปที่ `POST /api/setup` ({"code","wifiSsid","wifiPass"})
+* ECU เก็บชื่อ/รหัส Wi-Fi บ้าน และ Token (สุ่มเอง) ใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ทเข้าเราเตอร์บ้าน
+* ค้นหากล่องบน LAN: แอป broadcast `MOTORBOY?` UDP พอร์ต 47808 กล่องตอบ `MOTORBOY {json}` (ชื่อ เวอร์ชัน สถานะตั้งค่า IP) ไม่มีความลับในข้อความนี้
+* แอปเก็บ Token ไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`) รหัส Wi-Fi บ้านไม่ถูกเก็บในแอป
 
 ## 1) ฮาร์ดแวร์
 
@@ -85,7 +86,8 @@ pio run -t upload          # เฟิร์มแวร์
 pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 ```
 
-* Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
+* Wi-Fi (หลังตั้งค่า): station เข้าเราเตอร์บ้าน (2.4 GHz เท่านั้น, ESP8266) IP ได้จาก DHCP ของเราเตอร์
+* Wi-Fi (ตอนตั้งค่า): AP เปิด `MB-SETUP` ช่อง 6, IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
   มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
 * ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
@@ -529,11 +531,11 @@ dependencies {
 
 import android.content.Context
 
-/** Per-device secrets issued by the ECU during first-time setup. */
-data class Credentials(val ssid: String, val pass: String, val token: String)
+/** App token issued by the box during first-time setup. The Wi-Fi password stays on the box. */
+data class Credentials(val token: String)
 
 /**
- * Stores the device secrets in this app's private preferences (not in the APK, not in the repo).
+ * Stores the token in this app's private preferences (not in the APK, not in the repo).
  * android:allowBackup="false" in the manifest keeps the token out of cloud backups.
  */
 object CredentialStore {
@@ -541,19 +543,68 @@ object CredentialStore {
 
     fun load(ctx: Context): Credentials? {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val ssid = p.getString("ssid", null) ?: return null
-        val pass = p.getString("pass", null) ?: return null
         val token = p.getString("token", null) ?: return null
-        if (ssid.isEmpty() || pass.length < 8 || token.length < 32) return null
-        return Credentials(ssid, pass, token)
+        if (token.length < 32) return null
+        return Credentials(token)
     }
 
     fun save(ctx: Context, c: Credentials) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("ssid", c.ssid)
-            .putString("pass", c.pass)
             .putString("token", c.token)
             .commit()
+    }
+}
+''',
+    'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/Discovery.kt': r'''package com.motorboy.ecu
+
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.SocketTimeoutException
+import org.json.JSONObject
+
+/**
+ * Finds the box on the home Wi-Fi by UDP broadcast (port 47808).
+ * Sends "MOTORBOY?"; the box answers "MOTORBOY {json}". No secret is sent or received.
+ */
+object Discovery {
+    const val PORT = 47808
+
+    class Found(val ip: String, val provisioned: Boolean)
+
+    /** First box that answers within [timeoutMs], or null. Blocking: call off the UI thread. */
+    fun find(timeoutMs: Int = 3000): Found? {
+        val msg = "MOTORBOY?".toByteArray(Charsets.UTF_8)
+        val bcast = InetAddress.getByName("255.255.255.255")
+        val buf = ByteArray(512)
+        DatagramSocket().use { s ->
+            s.broadcast = true
+            s.soTimeout = 400
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var lastSend = 0L
+            while (System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (now - lastSend >= 500) {
+                    s.send(DatagramPacket(msg, msg.size, bcast, PORT))
+                    lastSend = now
+                }
+                try {
+                    val p = DatagramPacket(buf, buf.size)
+                    s.receive(p)
+                    val text = String(p.data, 0, p.length, Charsets.UTF_8)
+                    if (!text.startsWith("MOTORBOY ")) continue
+                    val j = JSONObject(text.substring(9))
+                    if (j.optString("name") != "MotorBoy") continue
+                    val ip = p.address.hostAddress ?: continue
+                    return Found(ip, j.optBoolean("provisioned", false))
+                } catch (e: SocketTimeoutException) {
+                    // no answer yet; the loop resends
+                } catch (e: Exception) {
+                    // malformed packet from another device; ignore
+                }
+            }
+        }
+        return null
     }
 }
 ''',
@@ -563,12 +614,21 @@ import android.net.Network
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** Shared access point to the ESP8266 (always through the bound Wi-Fi network). */
+/**
+ * Shared access point to the box.
+ * [host] is the setup AP address while the box is in first-time setup; after setup it is the
+ * box's IP on the home Wi-Fi, found by [Discovery].
+ */
 object Ecu {
-    const val HOST = "192.168.4.1"
-    const val BASE = "http://192.168.4.1"
+    const val SETUP_HOST = "192.168.4.1"
     const val HEADER = "X-MotorBoy-App"
 
+    @Volatile
+    var host: String = SETUP_HOST
+
+    val base: String get() = "http://$host"
+
+    /** Network to bind requests to (only during setup on the MB-SETUP AP); null = normal network. */
     @Volatile
     var network: Network? = null
 
@@ -576,9 +636,11 @@ object Ecu {
     @Volatile
     var token: String = ""
 
-    /** Opens a connection to the ECU with the app secret header attached. */
+    fun isEcuHost(h: String?): Boolean = h != null && h == host
+
+    /** Opens a connection to the box with the app secret header attached. */
     fun open(path: String, connectTimeout: Int = 6000, readTimeout: Int = 20000): HttpURLConnection {
-        val url = URL(BASE + path)
+        val url = URL(base + path)
         val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
         conn.setRequestProperty(HEADER, token)
         conn.connectTimeout = connectTimeout
@@ -616,6 +678,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -631,9 +694,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spinner: ProgressBar
     private lateinit var retry: Button
 
-    private lateinit var wifi: WifiConnector
     private lateinit var ota: OtaManager
-    private lateinit var setupPanel: LinearLayout
+    private lateinit var setupView: ScrollView
+    private lateinit var ssidInput: EditText
+    private lateinit var wifiPassInput: EditText
     private lateinit var setupStatus: TextView
     private lateinit var codeInput: EditText
     private lateinit var setupBtn: Button
@@ -737,16 +801,24 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             gravity = Gravity.CENTER; textSize = 20f
         }
+        ssidInput = EditText(this).apply {
+            hint = "ชื่อ Wi-Fi บ้าน (SSID)"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE); textSize = 18f
+        }
+        wifiPassInput = EditText(this).apply {
+            hint = "รหัส Wi-Fi บ้าน (8 ตัวขึ้นไป)"
+            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE); textSize = 18f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
         setupBtn = Button(this).apply {
             text = "ตั้งค่ากล่อง"
             setOnClickListener { runSetup() }
         }
-        setupPanel = LinearLayout(this).apply {
+        val setupPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#0A0A12"))
             setPadding(48, 48, 48, 48)
-            visibility = View.GONE
             addView(TextView(this@MainActivity).apply {
                 text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
                 setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
@@ -754,9 +826,16 @@ class MainActivity : AppCompatActivity() {
             })
             addView(setupStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
             addView(codeInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 24 })
+            addView(ssidInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
+            addView(wifiPassInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 8 })
             addView(setupBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 24 })
         }
-        root.addView(setupPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setupView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0A12"))
+            visibility = View.GONE
+            addView(setupPanel)
+        }
+        root.addView(setupView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
         ContextCompat.registerReceiver(this, batteryRx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -783,6 +862,7 @@ class MainActivity : AppCompatActivity() {
         if (missing.isEmpty()) startWifi() else permissions.launch(missing.toTypedArray())
     }
 
+    /** Router mode: the box is on the home Wi-Fi, so the normal network is used (no binding). */
     private fun startWifi() {
         val c = CredentialStore.load(this)
         if (c == null) {
@@ -790,13 +870,32 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Ecu.token = c.token
-        wifi = WifiConnector(this, c.ssid, c.pass)
-        wifi.connect { state, detail ->
-            when (state) {
-                WifiConnector.State.CONNECTING -> status.text = getString(R.string.connecting)
-                WifiConnector.State.CONNECTED -> onConnected()
-                WifiConnector.State.LOST -> if (!pageLoaded) showFailure(getString(R.string.failed) + " ($detail)")
-                WifiConnector.State.FAILED -> showFailure(getString(R.string.failed) + " ($detail)")
+        Ecu.network = null
+        findBox()
+    }
+
+    /**
+     * Looks for the box on the home LAN (UDP discovery). Retries until [untilMs], so the user
+     * has time to switch the phone back to the home Wi-Fi after setup.
+     */
+    private fun findBox(untilMs: Long = System.currentTimeMillis() + 30_000L) {
+        overlay.visibility = View.VISIBLE
+        spinner.visibility = View.VISIBLE
+        retry.visibility = View.GONE
+        status.text = getString(R.string.connecting)
+        thread(name = "mb-discover") {
+            val found = runCatching { Discovery.find(3000) }.getOrNull()
+            runOnUiThread {
+                when {
+                    found != null && !found.provisioned -> showSetup()
+                    found != null -> {
+                        Ecu.host = found.ip
+                        onConnected()
+                    }
+                    System.currentTimeMillis() < untilMs -> findBox(untilMs)
+                    else -> showFailure(getString(R.string.failed) +
+                        "\nไม่พบกล่องในเครือข่าย Wi-Fi นี้ ตรวจว่ามือถือเชื่อม Wi-Fi บ้านเดียวกับกล่อง และกล่องเปิดอยู่")
+                }
             }
         }
     }
@@ -805,7 +904,7 @@ class MainActivity : AppCompatActivity() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
         if (!pageLoaded) {
-            web.loadUrl(Ecu.BASE + "/", mapOf(Ecu.HEADER to Ecu.token))
+            web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
         } else {
             web.reload()
         }
@@ -814,9 +913,14 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ first-time setup
     private fun showSetup() {
         overlay.visibility = View.GONE
-        setupPanel.visibility = View.VISIBLE
+        setupView.visibility = View.VISIBLE
         setupBtn.isEnabled = true
-        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)\n\nก่อนกดตั้งค่า: ปิดข้อมูลมือถือ (4G) ชั่วคราว และให้ Wi-Fi เชื่อม MB-SETUP อยู่\n\nถ้าเชื่อมไม่ได้อัตโนมัติ: เปิด Wi-Fi ของมือถือ เลือก MB-SETUP แล้วกลับมากดตั้งค่า"
+        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\n" +
+            "1) เปิดข้อมูลมือถือ ปิดไว้ แล้วให้ Wi-Fi เชื่อม MB-SETUP\n" +
+            "2) กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n" +
+            "3) กรอกชื่อและรหัส Wi-Fi บ้าน (กล่องจะไปเชื่อมเราเตอร์นี้)\n" +
+            "4) กดตั้งค่า แล้วเปลี่ยนมือถือกลับไป Wi-Fi บ้าน\n\n" +
+            "ถ้าเชื่อม MB-SETUP ไม่ได้อัตโนมัติ: เลือก MB-SETUP ในการตั้งค่า Wi-Fi ของมือถือ แล้วกลับมากดตั้งค่า"
     }
 
     private fun setupFailed(msg: String) {
@@ -825,11 +929,15 @@ class MainActivity : AppCompatActivity() {
         setupStatus.text = "ตั้งค่าไม่สำเร็จ: $msg"
     }
 
-    /** Joins the open MB-SETUP AP, sends the one-time code, stores the issued secrets. */
+    /** Joins the open MB-SETUP AP, sends the one-time code and the home Wi-Fi name/password. */
     private fun runSetup() {
         if (setupBusy) return
         val code = codeInput.text.toString().trim()
+        val ssid = ssidInput.text.toString().trim()
+        val wpass = wifiPassInput.text.toString()
         if (code.length < 6) { setupStatus.text = "รหัสสั้นเกินไป"; return }
+        if (ssid.isEmpty() || ssid.length > 32) { setupStatus.text = "กรอกชื่อ Wi-Fi บ้านให้ถูกต้อง"; return }
+        if (wpass.length < 8 || wpass.length > 63) { setupStatus.text = "รหัส Wi-Fi บ้านต้องมี 8-63 ตัวอักษร"; return }
         setupBusy = true
         setupBtn.isEnabled = false
         setupStatus.text = "กำลังเชื่อมต่อ MB-SETUP..."
@@ -837,35 +945,45 @@ class MainActivity : AppCompatActivity() {
         setupNet.connect { state, detail ->
             when (state) {
                 WifiConnector.State.CONNECTING -> Unit
-                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, setupNet) }
+                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, ssid, wpass, setupNet) }
                 WifiConnector.State.LOST, WifiConnector.State.FAILED -> if (setupBusy) setupFailed("เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)")
             }
         }
     }
 
-    private fun postSetup(code: String, net: WifiConnector) {
+    private fun postSetup(code: String, ssid: String, wpass: String, net: WifiConnector) {
         try {
+            Ecu.host = Ecu.SETUP_HOST
             val c = Ecu.open("/api/setup", 6000, 15000)
             c.requestMethod = "POST"
             c.doOutput = true
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray(Charsets.UTF_8)) }
+            val body = JSONObject().put("code", code).put("wifiSsid", ssid).put("wifiPass", wpass)
+            c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val http = c.responseCode
-            val body = (if (http in 200..299) c.inputStream else c.errorStream)
+            val resp = (if (http in 200..299) c.inputStream else c.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             c.disconnect()
-            val j = JSONObject(body)
+            val j = JSONObject(resp)
             if (http != 200 || !j.optBoolean("ok", false)) {
-                runOnUiThread { setupFailed(j.optString("error", "HTTP $http")) }
+                runOnUiThread { net.disconnect(); setupFailed(j.optString("error", "HTTP $http")) }
                 return
             }
-            CredentialStore.save(this, Credentials(j.getString("ssid"), j.getString("pass"), j.getString("token")))
+            val token = j.getString("token")
+            CredentialStore.save(this, Credentials(token))
+            Ecu.token = token
             runOnUiThread {
                 setupBusy = false
                 net.disconnect()
-                setupPanel.visibility = View.GONE
+                setupView.visibility = View.GONE
                 codeInput.setText("")
-                begin()  // the ECU restarts with the new Wi-Fi; the normal connect flow takes over
+                wifiPassInput.setText("")
+                // The box restarts and joins the home router. The phone must go back to the home Wi-Fi.
+                overlay.visibility = View.VISIBLE
+                spinner.visibility = View.VISIBLE
+                retry.visibility = View.GONE
+                status.text = "ตั้งค่าเสร็จแล้ว กล่องกำลังเชื่อม Wi-Fi บ้าน\nเปลี่ยนมือถือกลับไป Wi-Fi บ้าน แล้วรอสักครู่"
+                findBox(System.currentTimeMillis() + 90_000L)
             }
         } catch (e: Exception) {
             runOnUiThread { net.disconnect(); setupFailed(e.message ?: "ผิดพลาด") }
@@ -901,7 +1019,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
-        if (::wifi.isInitialized) wifi.disconnect()
         web.destroy()
         super.onDestroy()
     }
@@ -1250,7 +1367,7 @@ class SecureWebViewClient(
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url
-        if (uri.host != Ecu.HOST) return reply(403, "Blocked", "blocked")
+        if (!Ecu.isEcuHost(uri.host)) return reply(403, "Blocked", "blocked")
         // Non-GET requests (fetch POST/upload) are not interceptable; the page JS adds the header itself.
         if (!request.method.equals("GET", ignoreCase = true)) return null
         return try {
@@ -1272,7 +1389,7 @@ class SecureWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        request.url.host != Ecu.HOST
+        !Ecu.isEcuHost(request.url.host)
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onPage(true)
     override fun onPageFinished(view: WebView, url: String?) = onPage(false)
@@ -1303,7 +1420,7 @@ import androidx.core.content.ContextCompat
  * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * The password comes from [CredentialStore] (per device). An empty [pass] means an open
+ * The setup password is typed by the user during setup (MB-SETUP only); no stored password. An empty [pass] means an open
  * network, which is used only for the one-time setup AP ("MB-SETUP").
  */
 class WifiConnector(
@@ -1566,11 +1683,10 @@ class WifiConnector(
 ''',
     'Android_App_Kotlin/app/src/main/res/xml/network_security_config.xml': r'''<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <!-- The ESP8266 access point serves plain HTTP on its private subnet only. -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">192.168.4.1</domain>
-    </domain-config>
+    <!-- The box is reached by its LAN IP (home Wi-Fi) or 192.168.4.1 (setup AP), which can't be
+         listed as a wildcard. Cleartext is allowed, but SecureWebViewClient only lets the page
+         talk to the box's own host; every other host is blocked. -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>
 ''',
     'Android_App_Kotlin/gradle/wrapper/gradle-wrapper.properties': r'''distributionBase=GRADLE_USER_HOME
@@ -3451,13 +3567,13 @@ namespace prov {
 
 static const char* kSetupFile = "/setup.json";
 static const char* kSetupSsid = "MB-SETUP";  // open AP used only until setup is done
-static const uint32_t kMagic = 0x4D424B31UL;  // "MBK1"
+static const uint32_t kMagic = 0x4D424B32UL;  // "MBK2": home Wi-Fi SSID/password + app token
 
 struct Record {
   uint32_t magic;
-  char ssid[33];
-  char pass[65];
-  char token[65];
+  char ssid[33];   // home router SSID (typed in the app during setup)
+  char pass[65];   // home router password (WPA2, 8-63 chars)
+  char token[65];  // app token, generated by the device
   uint32_t crc;
 };
 
@@ -3497,7 +3613,9 @@ inline bool loadSecrets() {
 }
 
 inline bool saveSecrets(const Secrets& s) {
-  if (s.ssid.length() > 32 || s.pass.length() < 8 || s.pass.length() > 63 || s.token.length() < 32 || s.token.length() > 64) return false;
+  if (s.ssid.length() == 0 || s.ssid.length() > 32) return false;
+  if (s.pass.length() < 8 || s.pass.length() > 63) return false;
+  if (s.token.length() < 32 || s.token.length() > 64) return false;
   Record r;
   memset(&r, 0, sizeof(r));
   r.magic = kMagic;
@@ -3532,13 +3650,8 @@ inline String randomPass(size_t n) {
   return out;
 }
 
-inline Secrets generate() {
-  Secrets s;
-  s.ssid = "MB-" + randomHex(8);
-  s.pass = randomPass(16);
-  s.token = randomHex(32);
-  return s;
-}
+// The Wi-Fi name and password come from the app (home router); only the app token is generated here.
+inline String newToken() { return randomHex(32); }
 
 // Setup code: stored by the factory build as {"code":"XXXX-XXXX"}. Compared case-insensitively,
 // ignoring '-' and spaces.
@@ -3591,11 +3704,13 @@ inline bool codeMatches(const String& entered) {
 }  // namespace prov
 ''',
     'ESP8266_Firmware/src/main.cpp': r'''// MotorBoy ECU Ecosystem - ESP8266 firmware
-// Hidden-SSID AP + app-exclusive HTTP API + Honda K-Line + Flash engine + dual OTA.
+// Home Wi-Fi station + UDP discovery + app-exclusive HTTP API + Honda K-Line + Flash engine + OTA.
+// Like a smart-home device: first setup uses a temporary "MB-SETUP" AP; after that the box joins the router.
 #include <Arduino.h>
 #include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <WiFiUdp.h>
 #include <LittleFS.h>
 #include <Updater.h>
 #include <ArduinoJson.h>
@@ -4090,17 +4205,39 @@ static void livePoll() {
 }
 
 // ------------------------------------------------------------------ setup / loop
-// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
-// with the per-device SSID and password.
+// Before setup: open "MB-SETUP" AP (only /api/setup works). After setup: station on the home
+// router (SSID/password given in the app). The box has no AP afterwards; it reconnects by itself.
 static void setupWifi() {
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
   if (prov::ready) {
-    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(prov::cur.ssid.c_str(), prov::cur.pass.c_str());
   } else {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
     WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
   }
+}
+
+// ------------------------------------------------------------------ UDP discovery (no token)
+// The app broadcasts "MOTORBOY?" on the home LAN; the box answers "MOTORBOY {json}" with its
+// name, version, setup state and IP. No secret is sent here.
+static WiFiUDP disco;
+static const uint16_t DISCO_PORT = 47808;
+
+static void discoveryPoll() {
+  int n = disco.parsePacket();
+  if (n <= 0) return;
+  char buf[24] = {0};
+  disco.read(buf, n < 23 ? n : 23);
+  if (strncmp(buf, "MOTORBOY?", 9) != 0) return;
+  String reply = String("MOTORBOY {\"name\":\"MotorBoy\",\"ver\":\"") + MOTORBOY_VERSION +
+                 "\",\"provisioned\":" + (prov::ready ? "true" : "false") +
+                 ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+  disco.beginPacket(disco.remoteIP(), disco.remotePort());
+  disco.write(reinterpret_cast<const uint8_t*>(reply.c_str()), reply.length());
+  disco.endPacket();
 }
 
 // ------------------------------------------------------------------ first-time setup (no token yet)
@@ -4117,20 +4254,26 @@ static void apiSetup() {
   if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
   if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
   if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
-  StaticJsonDocument<256> in;
-  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  StaticJsonDocument<384> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code") ||
+      !in.containsKey("wifiSsid") || !in.containsKey("wifiPass")) {
+    return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  }
   String code = in["code"].as<String>();
   if (!prov::codeMatches(code)) {
     setupFails++;
     return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
   }
-  prov::Secrets s = prov::generate();
+  prov::Secrets s;
+  s.ssid = in["wifiSsid"].as<String>();
+  s.pass = in["wifiPass"].as<String>();
+  s.token = prov::newToken();
+  if (s.ssid.length() == 0 || s.ssid.length() > 32) return sendErr(400, "ชื่อ Wi-Fi ไม่ถูกต้อง");
+  if (s.pass.length() < 8 || s.pass.length() > 63) return sendErr(400, "รหัส Wi-Fi ต้องมี 8-63 ตัวอักษร");
   if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
   LittleFS.remove(prov::kSetupFile);
-  DynamicJsonDocument d(384);
+  DynamicJsonDocument d(128);  // the Wi-Fi password is never echoed back
   d["ok"] = true;
-  d["ssid"] = s.ssid;
-  d["pass"] = s.pass;
   d["token"] = s.token;
   sendJson(d);
   rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
@@ -4146,6 +4289,7 @@ void setup() {
   prov::loadSecrets();
   liveData.load();
   setupWifi();
+  disco.begin(DISCO_PORT);
   kline.begin();
   FlashJob::hook = serveIdle;
   FlashJob::batteryHook = jobBatteryOk;
@@ -4175,6 +4319,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  discoveryPoll();
   job.step();
   if (!job.busy()) livePoll();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
