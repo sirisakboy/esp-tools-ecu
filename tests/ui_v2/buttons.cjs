@@ -74,7 +74,7 @@ const check = (name, cond) => { if (!cond) fails++; console.log((cond ? 'PASS ' 
   await sleep(900);
   check('file picker shows name', q('file-name').textContent === 'stage1.bin');
   check('size + checksum badges', q('file-badges').textContent.includes('SIZE SUPPORTED') && q('file-badges').textContent.includes('CHECKSUM OK'));
-  check('WRITE enabled once file valid', q('btn-write').disabled === false);
+  check('WRITE stays locked even with a valid file (WRITE_LOCKED)', q('btn-write').disabled === true);
 
   // ---- checksum panel: CHECK / algo buttons / FIX (demo: names containing 'broken' start invalid)
   pick(new w.File([new Uint8Array(32 * 1024).fill(0x22)], 'broken.bin')); await sleep(700);
@@ -89,8 +89,8 @@ const check = (name, cond) => { if (!cond) fails++; console.log((cond ? 'PASS ' 
   q('btn-fix').click(); await sleep(700);
   check('FIX -> badge FIXED', q('ck-badge').textContent === 'FIXED');
   check('FIX disabled after fixing', q('btn-fix').disabled === true);
-  check('WRITE enabled after FIX', q('btn-write').disabled === false);
-  check('RECOVERY button enabled when connected and idle', q('btn-recovery').disabled === false);
+  check('WRITE still locked after FIX', q('btn-write').disabled === true);
+  check('RECOVERY locked (writes ECU, same lock)', q('btn-recovery').disabled === true);
   check('SAVE UPLOADED FILE enabled once a file is loaded', q('btn-save-upload').disabled === false);
   pick(new w.File([new Uint8Array(32 * 1024).fill(0x11)], 'stage1.bin')); await sleep(800);
 
@@ -100,22 +100,26 @@ const check = (name, cond) => { if (!cond) fails++; console.log((cond ? 'PASS ' 
   check('non-.bin rejected with log message', term().includes('ไฟล์ต้องเป็น .bin'));
   pick(new w.File([new Uint8Array(32 * 1024).fill(0x22)], 'stage1.bin')); await sleep(900);
 
-  // ---- write: confirm then abort
-  q('btn-write').click(); await sleep(1100);
-  check('WRITE starts a flash job', q('stage').textContent.length > 0 && term().includes('เริ่มเขียน ECU'));
-  check('progress moves', Number(q('pct').textContent.replace('%', '')) > 0);
-  check('ABORT visible while running', !q('btn-abort').classList.contains('hide'));
-  q('btn-abort').click();
-  check('ABORT stops the job (log shows aborted)', await waitFor(() => term().includes('FLASH aborted')));
+  // ---- write is locked: clicking must not start a flash job (buttons are disabled, handler guards too)
+  // A disabled button does not fire click in the DOM, so the test checks that no job was started.
+  q('btn-write').click(); q('btn-recovery').click(); await sleep(400);
+  check('locked WRITE/RECOVERY start no job', !term().includes('เริ่มเขียน ECU') && !term().includes('เริ่มกู้ชีพ'));
 
-  // ---- read / backup
+  // ---- read / backup (the job that drives progress and ABORT in demo)
+  q('btn-read-ecu').click(); await sleep(1100);
+  check('READ/BACKUP starts a job', term().includes('เริ่มดูดไฟล์ ECU'));
+  check('progress moves', await waitFor(() => Number(q('pct').textContent.replace('%', '')) > 0, 4000));
+  check('ABORT visible while running', !q('btn-abort').classList.contains('hide'));
+  check('SAVE LAST DUMP disabled while running', q('btn-save-dump').disabled === true);
+  q('btn-abort').click();
+  check('ABORT stops the job (log shows aborted)', await waitFor(() => term().includes('DUMP aborted')));
+
+  // ---- read to completion, then save the dump from the box (no page-open trick needed)
   q('btn-read-ecu').click();
   check('READ/BACKUP runs to completion', await waitFor(() => term().includes('DUMP done')));
-  check('READ/BACKUP triggers download (demo: no file)', await waitFor(() => term().includes('DEMO: ไม่มีไฟล์จริงให้ดาวน์โหลด'), 2000));
-
-  // ---- write run to completion (demo job)
-  q('btn-write').click();
-  check('WRITE job reaches done', await waitFor(() => term().includes('FLASH done')));
+  check('SAVE LAST DUMP enabled after a finished read', await waitFor(() => q('btn-save-dump').disabled === false, 3000));
+  q('btn-save-dump').click();
+  check('SAVE LAST DUMP triggers download (demo: no file)', await waitFor(() => term().includes('DEMO: ไม่มีไฟล์จริงให้ดาวน์โหลด'), 2000));
 
   // ---- back to telemetry
   tab('tele').click(); await sleep(50);

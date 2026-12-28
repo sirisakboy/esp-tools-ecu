@@ -58,6 +58,11 @@ constexpr uint32_t ERASE_TIMEOUT_MS = 45000;
 constexpr float BAT_READY_V = 12.1f;  // > ready
 constexpr float BAT_CRIT_V  = 11.5f;  // <= critical : flashing forbidden
 
+// ---------- Write gate ----------
+// false = the box refuses every ECU write (WRITE and RECOVERY) with HTTP 403. Keep false until the
+// write path is bench-tested against a real ECU. Read/backup and checksum stay available.
+constexpr bool FLASH_WRITE_ENABLED = false;
+
 // ---------- Files ----------
 constexpr char F_UPLOAD[] = "/upload.bin";
 constexpr char F_DUMP[]   = "/dump.bin";

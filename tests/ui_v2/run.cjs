@@ -50,7 +50,7 @@ let fails = 0;
   check('file name shown', q('file-name').textContent === 'test.bin');
   check('size supported chip', q('file-badges').textContent.includes('SIZE SUPPORTED'));
   check('checksum chip', q('file-badges').textContent.includes('CHECKSUM OK'));
-  check('write enabled when ready', q('btn-write').disabled === false);
+  check('write locked even when ready (WRITE_LOCKED)', q('btn-write').disabled === true);
   check('ECU id shown', q('ecu-id').textContent.includes('8E'));
 
   setFile(new w.File([Buffer.alloc(40 * 1024)], 'bad.bin'));
@@ -64,7 +64,8 @@ let fails = 0;
 
   setFile(new w.File([Buffer.alloc(32 * 1024, 0x11)], 'test.bin'));
   await sleep(900);
-  q('btn-write').click();
+  // progress/abort are checked on the READ job (WRITE is locked)
+  q('btn-read-ecu').click();
   await sleep(1200);
   check('demo job progressing', Number(q('pct').textContent.replace('%', '')) > 0);
   check('abort visible while running', !q('btn-abort').classList.contains('hide'));

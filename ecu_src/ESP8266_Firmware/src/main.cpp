@@ -321,6 +321,7 @@ static void apiFlashStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   bool rec = server.arg("recovery") == "1";
   if (!batteryAllowsFlash(err)) return sendErr(412, err);

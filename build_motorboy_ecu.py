@@ -2011,6 +2011,7 @@ button{font:inherit;color:inherit}
       <div class="desc" id="stage">พร้อม</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
+      <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
@@ -2109,6 +2110,7 @@ const DEMO = (() => {
   let connected = false, liveOn = false, file = null, checked = null;
   let job = { kind: 'none', state: 'idle', stage: '', pct: 0, done: 0, total: 0, msg: '' };
   let timer = null;
+  let dumpDone = false;  // a finished READ/BACKUP stays on the box until the next read
   let dtcCodes = [{ code: 12, active: true }, { code: 37, active: false }];
   const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
   const wait = (ms, v) => new Promise(r => setTimeout(() => r(v), ms));
@@ -2119,7 +2121,10 @@ const DEMO = (() => {
     clearInterval(timer);
     timer = setInterval(() => {
       job.pct = clamp(job.pct + 4, 0, 100); job.done = job.pct;
-      if (job.pct >= 100) { clearInterval(timer); job.state = 'done'; job.msg = 'SIMULATION: เสร็จ (ไม่มีการเขียน ECU จริง)'; }
+      if (job.pct >= 100) {
+        clearInterval(timer); job.state = 'done'; job.msg = 'SIMULATION: เสร็จ (ไม่มีการเขียน ECU จริง)';
+        if (job.kind === 'dump') dumpDone = true;
+      }
     }, 300);
   }
 
@@ -2129,7 +2134,7 @@ const DEMO = (() => {
     hasToken: () => true,
     status: () => wait(80, {
       link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
-      job: { ...job }, files: { upload: file ? file.size : 0 },
+      job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
     }),
     live: () => wait(40, (() => {
       const t = (Date.now() - t0) / 1000;
@@ -2282,7 +2287,10 @@ function updateSafety() {
   $('btn-write').disabled = !ready || WRITE_LOCKED;
   $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
   $('btn-read').disabled = !S.connected;
-  $('btn-recovery').disabled = !(S.connected && !jobRunning());
+  // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
+  const files = (S.status && S.status.files) || {};
+  $('btn-recovery').disabled = !(S.connected && !jobRunning() && !WRITE_LOCKED && files.backup > 0);
+  $('btn-save-dump').disabled = !(files.dump > 0 && !jobRunning());
   $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
   $('btn-clear').disabled = !(S.connected && S.dtcRead);
   const fi2 = S.fileInfo;
@@ -2729,7 +2737,11 @@ function init() {
   $('btn-save-upload').addEventListener('click', async () => {
     try { await downloadFile('upload'); } catch (e) { log('บันทึกไฟล์ล้มเหลว: ' + e.message, 'e'); }
   });
+  $('btn-save-dump').addEventListener('click', async () => {
+    try { await downloadFile('dump'); } catch (e) { log('บันทึกไฟล์ dump ล้มเหลว: ' + e.message, 'e'); }
+  });
   $('btn-recovery').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('กู้ชีพกล่องถูกล็อก (การเขียน ECU ยังไม่ได้ทดสอบบนโต๊ะ)', 'w'); return; }
     if (!confirm('เริ่มกู้ชีพกล่อง (Safe-Speed)? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน')) return;
     try {
       await act('RECOVERY', () => S.backend.startFlash(true));
@@ -2934,6 +2946,11 @@ constexpr uint32_t ERASE_TIMEOUT_MS = 45000;
 // ---------- Battery gates (ECU side, volts) ----------
 constexpr float BAT_READY_V = 12.1f;  // > ready
 constexpr float BAT_CRIT_V  = 11.5f;  // <= critical : flashing forbidden
+
+// ---------- Write gate ----------
+// false = the box refuses every ECU write (WRITE and RECOVERY) with HTTP 403. Keep false until the
+// write path is bench-tested against a real ECU. Read/backup and checksum stay available.
+constexpr bool FLASH_WRITE_ENABLED = false;
 
 // ---------- Files ----------
 constexpr char F_UPLOAD[] = "/upload.bin";
@@ -4026,6 +4043,7 @@ static void apiFlashStart() {
 #ifdef MB_DEMO
   return sendErr(501, DEMO_MSG);
 #endif
+  if (!cfg::FLASH_WRITE_ENABLED) return sendErr(403, "การเขียน ECU ถูกล็อก (ยังไม่ทดสอบบนโต๊ะกับกล่องจริง)");
   String err;
   bool rec = server.arg("recovery") == "1";
   if (!batteryAllowsFlash(err)) return sendErr(412, err);
@@ -4595,6 +4613,7 @@ button{font:inherit;color:inherit}
       <div class="desc" id="stage">พร้อม</div>
       <button class="btn btn-cy" id="btn-write" type="button" disabled title="ล็อก: ยังไม่ทดสอบบนโต๊ะกับกล่องจริง">WRITE ECU FLASH (LOCKED)</button>
       <button class="btn btn-out" id="btn-read-ecu" type="button">READ / BACKUP ECU (.BIN)</button>
+      <button class="btn btn-out" id="btn-save-dump" type="button" disabled>SAVE LAST DUMP (.BIN)</button>
       <button class="btn btn-out" id="btn-save-upload" type="button" disabled>SAVE UPLOADED FILE (.BIN)</button>
       <button class="btn btn-out-red" id="btn-recovery" type="button" disabled>RECOVERY (SAFE-SPEED)</button>
       <button class="btn btn-out-red hide" id="btn-abort" type="button">ABORT</button>
@@ -4693,6 +4712,7 @@ const DEMO = (() => {
   let connected = false, liveOn = false, file = null, checked = null;
   let job = { kind: 'none', state: 'idle', stage: '', pct: 0, done: 0, total: 0, msg: '' };
   let timer = null;
+  let dumpDone = false;  // a finished READ/BACKUP stays on the box until the next read
   let dtcCodes = [{ code: 12, active: true }, { code: 37, active: false }];
   const KB_OK = [32, 48, 64, 96, 128, 192, 256, 384];
   const wait = (ms, v) => new Promise(r => setTimeout(() => r(v), ms));
@@ -4703,7 +4723,10 @@ const DEMO = (() => {
     clearInterval(timer);
     timer = setInterval(() => {
       job.pct = clamp(job.pct + 4, 0, 100); job.done = job.pct;
-      if (job.pct >= 100) { clearInterval(timer); job.state = 'done'; job.msg = 'SIMULATION: เสร็จ (ไม่มีการเขียน ECU จริง)'; }
+      if (job.pct >= 100) {
+        clearInterval(timer); job.state = 'done'; job.msg = 'SIMULATION: เสร็จ (ไม่มีการเขียน ECU จริง)';
+        if (job.kind === 'dump') dumpDone = true;
+      }
     }, 300);
   }
 
@@ -4713,7 +4736,7 @@ const DEMO = (() => {
     hasToken: () => true,
     status: () => wait(80, {
       link: { ecu: connected, id: connected ? '8E1A002C' : '', live: liveOn, ok: 1, err: 0, rtt: 42 },
-      job: { ...job }, files: { upload: file ? file.size : 0 },
+      job: { ...job }, files: { upload: file ? file.size : 0, dump: dumpDone ? 1 : 0, backup: 0 },
     }),
     live: () => wait(40, (() => {
       const t = (Date.now() - t0) / 1000;
@@ -4866,7 +4889,10 @@ function updateSafety() {
   $('btn-write').disabled = !ready || WRITE_LOCKED;
   $('btn-read-ecu').disabled = !(S.connected && !jobRunning());
   $('btn-read').disabled = !S.connected;
-  $('btn-recovery').disabled = !(S.connected && !jobRunning());
+  // RECOVERY writes the ECU, so it follows the same WRITE_LOCKED flag. It needs backup_orig.bin on the box.
+  const files = (S.status && S.status.files) || {};
+  $('btn-recovery').disabled = !(S.connected && !jobRunning() && !WRITE_LOCKED && files.backup > 0);
+  $('btn-save-dump').disabled = !(files.dump > 0 && !jobRunning());
   $('btn-save-upload').disabled = !(S.connected && S.fileLoaded);
   $('btn-clear').disabled = !(S.connected && S.dtcRead);
   const fi2 = S.fileInfo;
@@ -5313,7 +5339,11 @@ function init() {
   $('btn-save-upload').addEventListener('click', async () => {
     try { await downloadFile('upload'); } catch (e) { log('บันทึกไฟล์ล้มเหลว: ' + e.message, 'e'); }
   });
+  $('btn-save-dump').addEventListener('click', async () => {
+    try { await downloadFile('dump'); } catch (e) { log('บันทึกไฟล์ dump ล้มเหลว: ' + e.message, 'e'); }
+  });
   $('btn-recovery').addEventListener('click', async () => {
+    if (WRITE_LOCKED) { log('กู้ชีพกล่องถูกล็อก (การเขียน ECU ยังไม่ได้ทดสอบบนโต๊ะ)', 'w'); return; }
     if (!confirm('เริ่มกู้ชีพกล่อง (Safe-Speed)? ห้ามปิดสวิตช์กุญแจระหว่างทำงาน')) return;
     try {
       await act('RECOVERY', () => S.backend.startFlash(true));
