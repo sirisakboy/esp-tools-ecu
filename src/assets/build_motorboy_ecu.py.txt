@@ -1439,10 +1439,30 @@ class WifiConnector(
                 allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
             }
         }
-        wifi.configuredNetworks?.filter { it.SSID == quoted }?.forEach { wifi.removeNetwork(it.networkId) }
-        val id = wifi.addNetwork(conf)
+        // configuredNetworks needs location permission on Android 8; without it the list is empty
+        // and an old MB-SETUP entry stays behind, which makes addNetwork() return -1.
+        if (ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.ACCESS_FINE_LOCATION)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            post(State.FAILED, "ต้องอนุญาตตำแหน่งก่อน (Android 8 ใช้สิทธิ์นี้อ่านรายการ Wi-Fi)")
+            return
+        }
+        val old = wifi.configuredNetworks?.filter { it.SSID == quoted }.orEmpty()
+        old.forEach { wifi.removeNetwork(it.networkId) }
+        var id = wifi.addNetwork(conf)
         if (id < 0) {
-            post(State.FAILED, "addNetwork")
+            // Fallback: update the stored entry for the same SSID instead of adding a second one.
+            val stored = wifi.configuredNetworks?.firstOrNull { it.SSID == quoted }
+                ?: old.firstOrNull()
+            android.util.Log.w("MotorBoyWifi", "addNetwork failed, stored=${stored?.networkId}")
+            if (stored != null) {
+                conf.networkId = stored.networkId
+                id = wifi.updateNetwork(conf)
+                if (id < 0) id = stored.networkId
+            }
+        }
+        if (id < 0) {
+            android.util.Log.e("MotorBoyWifi", "addNetwork and updateNetwork both failed for $quoted")
+            post(State.FAILED, "addNetwork (ลองเปิด Wi-Fi ของมือถือเลือก MB-SETUP เองแล้วกดตั้งค่าอีกครั้ง)")
             return
         }
         armTimeout(35_000)
