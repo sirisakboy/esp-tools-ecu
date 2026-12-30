@@ -6,6 +6,6 @@
   },
   "filesystem": {
     "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b254ce58-esp-tools-ecu/firmware/demo/littlefs.bin",
-    "sha256": "3024603f6c3909a31ad2c2f8750b7c2c96dbcb331862fc21371e2c53a4fd5c47"
+    "sha256": "64a731186ddd9d8a67944c1c842b6e9ee016bdfdd20f8a451b24cfc58dffc39e"
   }
 }
