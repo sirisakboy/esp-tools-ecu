@@ -480,8 +480,10 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    // USB-OTG provisioning: talks to the ESP8266 USB serial port (CP210x / CH340 / FTDI / PL2303)
-    implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
+    // USB-OTG provisioning: talks to the ESP8266 USB serial port (CP210x / CH340 / FTDI / PL2303).
+    // v3.8.1: exact JitPack tag (v-prefixed) and built with compileSdk 34, matching this app
+    // (3.12.0 requires compileSdk 35 -> checkDebugAarMetadata fails).
+    implementation("com.github.mik3y:usb-serial-for-android:v3.8.1")
 }
 ''',
     'Android_App_Kotlin/app/src/main/AndroidManifest.xml': r'''<?xml version="1.0" encoding="utf-8"?>
