@@ -20,11 +20,11 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 
 /**
- * Dual-version automatic Wi-Fi join for the box's own AP (credentials from [CredentialStore],
- * issued during OTG provisioning).
+ * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * An empty [pass] would mean an open network (supported for completeness; the box's AP is WPA2).
+ * The password comes from [CredentialStore] (per device). An empty [pass] means an open
+ * network, which is used only for the one-time setup AP ("MB-SETUP").
  */
 class WifiConnector(
     context: Context,

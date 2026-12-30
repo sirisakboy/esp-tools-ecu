@@ -1,40 +1,18 @@
-# MotorBoy ECU Ecosystem — DocTor S.1
+# MotorBoy ECU — Android Native App (DocTor S.1)
 
-ระบบวินิจฉัย K-Line สำหรับ ECU Honda: กล่อง ESP8266 + L9637D, แอป Android, และหน้าเว็บที่อยู่ในกล่อง
+Native Kotlin & Jetpack Compose Android application for the **MotorBoy ECU Ecosystem V4.1**, rewritten from the web/preview project while preserving all hardware integration and diagnostic workflows.
 
-## เริ่มต้นอย่างรวดเร็ว
+## Core Features
+
+- **MotorBoy Central V4.1 Balanced UI**: Dark obsidian aesthetic (`#0A0A12`) with bundled `Noto Sans Thai` + `JetBrains Mono` typography, 7dp peripheral Calm Technology cue dots (clock, car battery, phone battery, K-Line link), 48dp contextual assistant, and 3-second single-sentence non-blocking status banner.
+- **Live Telemetry & K-Line Heartbeat**: Real-time RPM hero readout, Compose Canvas K-Line heartbeat waveform driven by ECU response timing (`silent`, `fast ≤ 150 ms`, `slow > 150 ms`), and live TPS, BAT, ECT, O2, IGN, and INJ sensor grid.
+- **5-Step Sequential Beacon Flasher**: Connect ECU, Dump `.bin` backup, Pick `.bin` (32–384 KB via Android SAF or built-in demo images), SUM16/SUM32 complement checksum verification & repair (`ChecksumEngine`), and Calm Technology press-and-hold Flash & Safe-Speed Recovery with 25/50/75/100% tactile progress haptics.
+- **Diagnostics & Health Scan**: Honda K-Line MIL DTC reader/clear, 10-second live sensor health evaluator (`HealthEvaluator`), and `/api/map` channel calibration table viewer.
+- **Hardware Wi-Fi, First-Time Setup & Dual-OTA**: Dual-version `WifiConnector` (Android 8–9 `WifiConfiguration` and Android 10+ `WifiNetworkSpecifier`), `MB-SETUP` provisioning with `CredentialStore`, `MediaStore` `.bin` downloads to `Download/MotorBoy`, and Dual-OTA manifest download (4G/5G + SHA-256) + offline push to ESP8266 `/update`.
+- **Built-in Demo Simulator**: Full interactive simulator mode with live controls for K-Line response speed, car battery voltage, phone battery level, and night cue state.
+
+## Build & Run
 
 ```bash
-# 1) สร้างโฟลเดอร์ + zip (ไม่มีค่าลับถูกสร้างตอนบิลด์)
-python build_motorboy_ecu.py
-
-# 2) บิลด์ firmware + LittleFS + APK (ต้องมี PlatformIO และ Gradle)
-python build_motorboy_ecu.py --build
-
-# 3) แฟลชลง ESP8266 ทาง USB (firmware + LittleFS)
-python build_motorboy_ecu.py --upload --port COM5
-
-# ตั้งค่า URL สำหรับ OTA ผ่านอินเทอร์เน็ต
-python build_motorboy_ecu.py --new-secrets --ota-url https://your.host/motorboy/manifest.json
+./gradlew :app:assembleDebug
 ```
-
-**ตั้งค่าครั้งแรก (บังคับใช้ OTG):** เสียบกล่องเข้ากับมือถือด้วยสาย OTG แล้วเปิดแอป MotorBoy —
-แอปเลือกโหมด Wi-Fi ให้กล่องได้: **กล่องปล่อย Wi-Fi เอง (ตัวส่ง)** / **กล่องเข้า Wi-Fi ของเรา (ตัวรับ — สั่งให้กล่องค้นหาเครือข่ายรอบตัวได้)** /
-**อัตโนมัติทั้งสองแบบ (ค่าเริ่มต้น)** จากนั้นกล่องจะสุ่มชื่อ Wi-Fi, รหัส และ token ของตัวเอง
-รายละเอียดโปรโตคอลอยู่ที่ [`PROVISIONING_OTG.md`](PROVISIONING_OTG.md)
-รีเซ็ตกล่อง / แก้ค่า Wi-Fi ทีหลังก็ทำผ่าน OTG ด้วย (ต้องใช้ token ของเจ้าของเดิม)
-
-## เอกสาร
-
-- [`PROVISIONING_OTG.md`](PROVISIONING_OTG.md) — สเปกการตั้งค่า/รีเซ็ตผ่าน OTG (สำหรับทีมแอป)
-- [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md) — คู่มือการใช้งาน (ติดตั้ง, ตั้งค่า, ใช้งาน, OTA, โหมด demo)
-- [`CODE_REVIEW.md`](CODE_REVIEW.md) — ผลการรีวิวโค้ดและข้อจำกัดที่ยังเปิด
-- [`ecu_src/README.md`](ecu_src/README.md) — รายละเอียดทางเทคนิคของ firmware และแอป
-- [`docs/HARDWARE_PINS.md`](docs/HARDWARE_PINS.md) — แผนผังขา ESP8266 และ L9637D
-- [`docs/ECU_SPEC_TODO.md`](docs/ECU_SPEC_TODO.md) — สเปก checksum, Recovery, Read Flash, HEALTH_CHECK
-
-## สำคัญ
-
-- ไม่มีค่าลับ (Wi-Fi/token) ใน firmware หรือ APK — กล่องสุ่มค่าเหล่านี้เองตอนตั้งค่าครั้งแรกผ่าน OTG
-- โหมด demo (`nodemcuv2_demo`) ใช้ทดสอบแอปและ OTA เท่านั้น ห้ามใช้กับรถจริง (ตั้งค่าผ่าน OTG เช่นเดียวกับเครื่องจริง)
-- การเขียน ECU จริงยังไม่ได้ยืนยันบนฮาร์ดแวร์ ทดสอบบนโต๊ะก่อนเสมอ

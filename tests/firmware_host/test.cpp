@@ -8,10 +8,6 @@
 #include "kline.h"
 #include "checksum.h"
 #include "ecu_flash.h"
-#ifdef HAS_PROV_V2
-#include "EEPROM.h"
-#include "provision.h"
-#endif
 #include <cstdio>
 #include <cstdlib>
 
@@ -22,9 +18,6 @@ void delayMicroseconds(uint32_t) {}
 void yield() {}
 SerialClass Serial;
 LittleFSClass LittleFS;
-#ifdef HAS_PROV_V2
-EEPROMClass EEPROM;
-#endif
 
 // ---------------- simulated ECU ----------------
 static std::vector<uint8_t> mem;
@@ -223,66 +216,6 @@ int main(int argc, char** argv) {
     CHECK(!ok, "oversized answer rejected");
     printf("  (no sanitizer report = no overflow)\n");
   }
-#ifdef HAS_PROV_V2
-  else if (!strcmp(sc, "G")) {
-    printf("G (provision v2): OTG provisioning round-trip + corrupted record + wipe\n");
-    EEPROM.mem.assign(sizeof(prov::Record), 0xFF);
-    prov::loadSecrets();
-    CHECK(!prov::ready, "fresh device is unprovisioned");
-    prov::Secrets s;
-    s.apSsid = "MB-1a2b3c4d";
-    s.apPass = "wifipassword";
-    s.staSsid = "home-wifi";
-    s.staPass = "homepassword";
-    s.token = "0123456789abcdef0123456789abcdef";
-    s.wifiMode = prov::MODE_AUTO;
-    s.apHidden = true;
-    CHECK(prov::saveSecrets(s), "saveSecrets accepts a valid AUTO config");
-    CHECK(prov::ready, "device becomes provisioned");
-    CHECK(prov::cur.token == "0123456789abcdef0123456789abcdef", "token survives save/load");
-    CHECK(prov::cur.apSsid == "MB-1a2b3c4d", "AP ssid survives save/load");
-    CHECK(prov::cur.staSsid == "home-wifi", "STA ssid survives save/load");
-    CHECK(prov::cur.wifiMode == prov::MODE_AUTO, "wifi mode survives save/load");
-    CHECK(prov::cur.apHidden, "AP hidden flag survives save/load");
-    EEPROM.mem[10] ^= 0x01;  // flip a bit inside the record: CRC must fail
-    prov::loadSecrets();
-    CHECK(!prov::ready, "corrupted EEPROM record -> factory state (re-provisionable over OTG)");
-    prov::wipe();
-    prov::loadSecrets();
-    CHECK(!prov::ready, "wipe() leaves the device unprovisioned");
-    printf("  msg: mode=%s\n", prov::modeName(prov::MODE_STA));
-  } else if (!strcmp(sc, "H")) {
-    printf("H (provision v2): invalid configs are rejected, nothing is saved\n");
-    EEPROM.mem.assign(sizeof(prov::Record), 0xFF);
-    prov::loadSecrets();
-    CHECK(!prov::ready, "start unprovisioned");
-    prov::Secrets s;
-    s.apSsid = "MB-test";
-    s.apPass = "short";
-    s.token = "0123456789abcdef0123456789abcdef";
-    s.wifiMode = prov::MODE_AP;
-    CHECK(!prov::saveSecrets(s), "short AP password rejected");
-    s.apPass = "goodpassword";
-    s.token = "tooshort";
-    CHECK(!prov::saveSecrets(s), "short token rejected");
-    s.token = "0123456789abcdef0123456789abcdef";
-    s.wifiMode = prov::MODE_STA;
-    s.staSsid = "";
-    s.staPass = "";
-    CHECK(!prov::saveSecrets(s), "STA mode without sta_ssid rejected");
-    s.staSsid = "home-wifi";
-    s.staPass = "";
-    CHECK(!prov::saveSecrets(s), "STA network without a password rejected");
-    s.staPass = "homepassword";
-    CHECK(prov::saveSecrets(s), "valid STA config accepted");
-    CHECK(prov::ready, "device provisioned");
-    CHECK(prov::cur.wifiMode == prov::MODE_STA, "STA mode stored");
-    uint8_t m = 99;
-    CHECK(!prov::modeFromName("bogus", m), "unknown mode name rejected");
-    CHECK(prov::modeFromName("auto", m) && m == prov::MODE_AUTO, "mode names map back to the enum");
-    CHECK(strcmp(prov::modeName(prov::MODE_AP), "ap") == 0, "modeName(AP) == ap");
-  }
-#endif
   printf("RESULT %s failures=%d\n", sc, failures);
   return failures ? 1 : 0;
 }

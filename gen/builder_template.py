@@ -6,16 +6,16 @@ build_motorboy_ecu.py  --  MotorBoy ECU Ecosystem V4.1 builder
 
 Creates the project tree, packs it into MotorBoy_ECU_Ecosystem_V4.1.zip and (optionally)
 builds / uploads it. No Wi-Fi secret or app token is compiled into the firmware or the APK.
-
-First-time setup is done over USB (OTG) from the Android app: the app picks the Wi-Fi
-role (the box broadcasts its own AP, joins the user's Wi-Fi, or both - see
-PROVISIONING_OTG.md), and the box then generates its own SSID, password and app token.
-There is no one-time setup code any more.
+Each box gets a one-time SETUP CODE (data/setup.json on LittleFS, printed here and in
+BUILD_INFO.txt). The app asks for that code once; the ECU then generates its own SSID,
+Wi-Fi password and app token, stores them in EEPROM and deletes setup.json.
 
     python build_motorboy_ecu.py                       # generate folder + .zip
     python build_motorboy_ecu.py --build               # + pio run / buildfs / gradle assembleRelease
     python build_motorboy_ecu.py --build --upload      # + flash the ESP8266 (firmware + LittleFS)
     python build_motorboy_ecu.py --upload --port COM5  # explicit serial port
+
+The setup code is re-used on the next run (until --new-secrets rotates it).
 
 Only the Python standard library is required.
 """
@@ -24,7 +24,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import string
 import subprocess
 import sys
 import zipfile
@@ -32,6 +34,7 @@ from datetime import datetime
 
 VERSION = "4.1.0"
 PACKAGE = "MotorBoy_ECU_Ecosystem_V4.1"
+SETUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I: easy to read off the box
 PIO_ENV = "nodemcuv2"
 
 # --------------------------------------------------------------------------------------
@@ -57,22 +60,30 @@ def log(msg):
     print("[motorboy] " + msg, flush=True)
 
 
+def rand_string(n, alphabet):
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
 def load_or_create_build(pkg_dir, args):
-    """Per-build values. Only the OTA manifest URL: no Wi-Fi secret or token."""
+    """Per-build values. Only the one-time setup code and the OTA URL: no Wi-Fi secret or token."""
     info_path = os.path.join(pkg_dir, "BUILD_INFO.json")
     saved = {}
     if os.path.isfile(info_path) and not args.new_secrets:
         try:
             with open(info_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            log("re-using OTA URL from existing BUILD_INFO.json")
+            log("re-using setup code from existing BUILD_INFO.json")
         except (OSError, ValueError):
             saved = {}
+    code = saved.get("SETUP_CODE") or ("%s-%s" % (rand_string(4, SETUP_ALPHABET), rand_string(4, SETUP_ALPHABET)))
+    if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", code):
+        raise SystemExit("saved SETUP_CODE is malformed; re-run with --new-secrets")
     ota = (args.ota_url if args.ota_url is not None else saved.get("OTA_URL", "")).strip()
     # the value is written into gradle.properties and Kotlin source: no quotes, spaces or backslashes
     if not re.fullmatch(r"|https://[^\s\"'\\]+", ota):
         raise SystemExit("--ota-url must be an https:// URL without spaces, quotes or backslashes")
     return {
+        "SETUP_CODE": code,
         "OTA_URL": ota,
         "VERSION": VERSION,
     }
@@ -95,6 +106,13 @@ def write_tree(pkg_dir, ctx):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(render(content, ctx))
         written.append(rel)
+    # one-time setup file for LittleFS (per box; deleted by the firmware after setup)
+    setup_rel = "ESP8266_Firmware/data/setup.json"
+    path = os.path.join(pkg_dir, *setup_rel.split("/"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"code": ctx["SETUP_CODE"]}, f)
+    written.append(setup_rel)
     return written
 
 
@@ -104,10 +122,10 @@ def write_build_info(pkg_dir, ctx):
     txt = (
         "MotorBoy ECU Ecosystem V%(VERSION)s  (generated %(when)s)\n"
         "----------------------------------------------------------\n"
+        "SETUP CODE  : %(SETUP_CODE)s   (print on the box; one-time, used by the app on first run)\n"
         "OTA manifest: %(OTA)s\n\n"
-        "First-time setup: connect the box to the phone with an OTG cable and run the\n"
-        "MotorBoy app (see PROVISIONING_OTG.md). The box generates its own Wi-Fi name,\n"
-        "password and app token during setup - nothing secret is written at build time.\n"
+        "Wi-Fi name, password and app token are created by the ECU itself at setup.\n"
+        "KEEP THIS FILE PRIVATE: anyone with the setup code can claim the box before its owner.\n"
     ) % dict(ctx, when=datetime.now().strftime("%Y-%m-%d %H:%M"), OTA=ctx["OTA_URL"] or "(disabled)")
     with open(os.path.join(pkg_dir, "BUILD_INFO.txt"), "w", encoding="utf-8") as f:
         f.write(txt)
@@ -116,7 +134,7 @@ def write_build_info(pkg_dir, ctx):
 def self_check(pkg_dir):
     """Static sanity checks on the generated tree."""
     problems = []
-    for rel in list(FILES):
+    for rel in list(FILES) + ["ESP8266_Firmware/data/setup.json"]:
         if not os.path.isfile(os.path.join(pkg_dir, *rel.split("/"))):
             problems.append("missing " + rel)
     if os.path.exists(os.path.join(pkg_dir, "ESP8266_Firmware", "include", "secrets.h")):
@@ -238,7 +256,7 @@ def main():
     ap = argparse.ArgumentParser(description="MotorBoy ECU Ecosystem V%s builder" % VERSION)
     ap.add_argument("--out", default="motorboy_out", help="output directory (default: motorboy_out)")
     ap.add_argument("--ota-url", default=None, help="manifest.json URL for internet OTA download (default: disabled)")
-    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json (kept for compatibility; no secret is generated at build time)")
+    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json and generate a new setup code")
     ap.add_argument("--no-zip", action="store_true", help="do not create the .zip")
     ap.add_argument("--build", action="store_true", help="build firmware, LittleFS image and APK")
     ap.add_argument("--upload", action="store_true", help="upload firmware + LittleFS to the ESP8266 via USB")
@@ -271,6 +289,7 @@ def main():
     if args.upload:
         upload_all(pkg_dir, args.port)
 
+    log("SETUP CODE for the box: %s   (also in BUILD_INFO.txt)" % ctx["SETUP_CODE"])
     log("done.")
 
 

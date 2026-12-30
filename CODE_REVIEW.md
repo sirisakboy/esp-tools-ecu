@@ -1,31 +1,10 @@
 # MotorBoy ECU Ecosystem — Code Review (อัปเดต)
 
-- Branch: `arena/fb5675fa-esp-tools-ecu` (จาก `4fc3af0`)
-- วันที่รีวิว: 2026-12-28 (อัปเดต 2026-12-29)
+- Branch: `arena/96630e74-esp-tools-ecu` (จาก `db7341a`)
+- วันที่รีวิว: 2026-12-28
 - ขอบเขต: ESP8266 firmware (`ecu_src/ESP8266_Firmware`), Android app (`ecu_src/Android_App_Kotlin`), เว็บ UI (`ui_v2`, `data/index.html`), builder/generator (`gen/`, `build_motorboy_ecu.py`), CI (`.github/workflows/ci.yml`), เอกสาร (`docs/`, README)
 
 > รีวิวฉบับนี้แทนที่รีวิวก่อนหน้า (ที่เขียนว่า firmware/APK ยังไม่ได้ compile) ตอนนี้ CI คอมไพล์ได้แล้ว ดูหลักฐานในหัวข้อ 2
-
-## อัปเดต 2026-12-29: เปลี่ยนการตั้งค่าครั้งแรกเป็น OTG (breaking)
-
-- **ตั้งค่าครั้งแรก / แก้ Wi-Fi / รีเซ็ตกล่อง ทำผ่าน USB (OTG) จากแอปเท่านั้น** — ลบ flow เดิม (AP เปิด `MB-SETUP`, รหัสตั้งค่า, `POST /api/setup`) ออกทั้งหมด → ปิดข้อ N4 และ N5 ด้านล่าง
-- กล่องรองรับ 2 บทบาท Wi-Fi: `ap` (ตัวส่ง = ปล่อย Wi-Fi เอง) / `sta` (ตัวรับ = เข้า Wi-Fi ของผู้ใช้, สั่งค้นหาเครือข่ายได้) / `auto` (ค่าเริ่มต้น, ทำทั้งสองอย่าง + mDNS `motorboy-<id>.local`)
-- แก้ค่า/รีเซ็ตกล่องที่ตั้งค่าแล้วต้องใช้ **token ปัจจุบัน** → เสียบ OTG ด้วยเครื่องอื่นยึดกล่องไม่ได้; ข้อจำกัดที่ยอมรับ: เจ้าของลืม token จะรีเซ็ตเองไม่ได้ (เคสฉุกเฉินเป็นงานแยก)
-- โปรโตคอลสเปก: `PROVISIONING_OTG.md` (root) · เฟิร์มแวร์: `provision.h` (record "MBK2") + `otgService()` ใน `main.cpp` · แอป: `OtgProvisioner.kt` (+ dependency `usb-serial-for-android`)
-- ทดสอบใหม่ใน host harness: scenario **G/H** (provision round-trip, record เสีย → กลับสถานะโรงงาน, ตรวจ validation) — รันด้วย `tests/firmware_host/run.sh` และ CI job `host-harness`
-- **Breaking:** record EEPROM เก่า ("MBK1") ไม่ถูกอ่านอีก — กล่องที่เคยตั้งค่าด้วยเฟิร์มแวร์เก่าจะกลับสู่สถานะโรงงานหลังอัปเดต (ตั้งค่าใหม่ผ่าน OTG) · แอปเวอร์ชันเก่าใช้กับเฟิร์มแวร์นี้ไม่ได้
-
-### Deep review รอบที่ 2 (2026-12-29) — บั๊กที่จับได้และแก้แล้ว
-
-| รหัส | ระดับ | เรื่อง | ที่อยู่ |
-|---|---|---|---|
-| R1 | **High** | Provision response ไม่ได้แนบ `ap.pass` — เมื่อผู้ใช้เว้นว่าง (ให้กล่องสุ่ม) แอปบันทึกรหัสว่าง ทำให้ `CredentialStore.load()` ล้มและติดหน้าตั้งค่าตลอด | `main.cpp` `otgHandleLine` + `MainActivity.otgProvision` |
-| R2 | **High** | โหมด `sta` ใช้ไม่ได้: แอปไม่รู้ IP กล่องบน Wi-Fi บ้าน (`staIp` ว่างตลอด) → ค้นหาด้วย mDNS (NsdManager `motorboy-*.local`) และใช้เป็น fallback เมื่อจับ AP กล่องไม่ได้ด้วย | `MainActivity.discoverBox()` |
-| R3 | **High** | Backup ก่อนลบแฟลชไม่ถูกตรวจความครบถ้วน (`copyFile` ไม่เช็กผล + ไม่เทียบขนาด) — ถ้า copy ล้มเหลวจะลบแฟลชด้วย backup ที่ไม่ครบ = กู้ไม่ได้ | `ecu_flash.h` `copyFile()`→bool, `backupOk()` ก่อนเข้าเฟส Erase |
-| R4 | Medium | OTA ยอมรับ manifest ที่ไม่มี sha256 (H5) → **บังคับ** ปฏิเสธไฟล์ที่ไม่มี sha256 | `OtaManager.download()` |
-| R5 | Medium | `Ecu.open()` ส่ง header token ออก LAN อื่นเมื่อไม่ได้ bind network → อนุญาต default network เฉพาะโหมด `sta` (host ไม่ใช่ AP address) | `Ecu.kt` |
-| R6 | Low | CI build (ไม่ผ่าน builder) รายงานเวอร์ชันเป็น literal `@@VERSION@@` → `cfg::versionString()` แปลงเป็น `0.0.0-dev` | `config.h`, `main.cpp` |
-| R7 | Low | `/api/download` ไม่เช็ก `job.busy()` → ได้ไฟล์ครึ่ง ๆ กลางงาน | `main.cpp` `apiDownload` |
 
 ## 0. ความคืบหน้านับจากรีวิวก่อนหน้า
 
@@ -56,8 +35,8 @@
 | N1 | **High** (การใช้งาน) | Firmware demo (`MB_DEMO`) สามารถ OTA ลงกล่อง ECU จริงได้ — ไม่มีตัวบอกประเภท (variant) ใน manifest/firmware จึงอาจทำให้เครื่องจริงแสดงค่าจำลองโดยไม่รู้ตัว | **ยังเปิด** — แนะนำ: เพิ่ม `variant` ใน manifest และให้ firmware ปฏิเสธ OTA ที่ variant ไม่ตรงกับตัวเอง |
 | N2 | Medium | builder `--build` จะเลือก `gradlew` ทั้งที่ไม่มี `gradle-wrapper.jar` (ไฟล์ binary ไม่ได้ถูกฝังในแพ็กเกจ) | **แก้แล้ว** — ใช้ wrapper เฉพาะเมื่อมี jar, ไม่งั้นใช้ `gradle` ที่ติดตั้งในเครื่อง |
 | N3 | Medium | OTA: sha256 เป็น optional (ยังเปิดจาก H5) และไม่มี signature; manifest กับไฟล์ไบนารีอยู่ที่เดียวกัน (GitHub) | **ยังเปิด** |
-| N4 | Medium | ตั้งค่าครั้งแรก: token ถูกส่งกลับใน response ของ `POST /api/setup` ผ่าน AP แบบเปิด (`MB-SETUP`) — ผู้ที่อยู่ใกล้และดักแพ็กเกตได้ในช่วงนั้นเห็น token | **แก้แล้ว (2026-12-29)** — ตั้งค่าผ่าน USB/OTG เท่านั้น ค่าลับไม่เดินทางบน Wi-Fi อีก |
-| N5 | Medium (การใช้งาน) | ไม่มีการรีเซ็ต/ตั้งค่าใหม่ — ถ้าเจ้าของคนแรกหายไป หรือเปลี่ยนโทรศัพท์ ต้องแฟลชใหม่ | **แก้แล้ว (2026-12-29)** — รีเซ็ต/ตั้งค่าใหม่ผ่าน OTG (ต้องมี token เดิม; เคสลืม token เป็นข้อจำกัดที่ยังเปิด — อภิปรายแยก) |
+| N4 | Medium | ตั้งค่าครั้งแรก: token ถูกส่งกลับใน response ของ `POST /api/setup` ผ่าน AP แบบเปิด (`MB-SETUP`) — ผู้ที่อยู่ใกล้และดักแพ็กเก็ตได้ในช่วงนั้นเห็น token | **ยังเปิด** — แนะนำ: AP ที่มีรหัสพิมพ์บนกล่อง หรือแลกคีย์แบบ ECDH ก่อนส่ง token |
+| N5 | Medium (การใช้งาน) | ไม่มีการรีเซ็ต/ตั้งค่าใหม่ — ถ้าเจ้าของคนแรกหายไป หรือเปลี่ยนโทรศัพท์ ต้องแฟลชใหม่ | **ยังเปิด** — แนะนำ: ปุ่มรีเซ็ตที่ต้องกดค้างบนกล่อง หรือรหัสรีเซ็ตที่ออกจากกล่อง |
 | N6 | Low | `CredentialStore` เก็บ token ใน SharedPreferences แบบ plain text (ไม่เข้ารหัส; เครื่อง root อ่านได้) | **ยังเปิด** — `allowBackup=false` ป้องกัน backup บนคลาวด์แล้ว |
 | N7 | Low | `/update` และ `/api/upload` ตรวจสิทธิ์ใน handler (ถูกต้อง แต่เสี่ยงเมื่อมีคนเพิ่ม route ใหม่) | **ยังเปิด** — แนะนำให้ย้ายการตรวจไปที่ระดับ `server.on` เหมือน `route()` |
 | N8 | Low | ค่าที่ตั้งเอง: `/api/status` ใช้ `DynamicJsonDocument(1024)` และ `apiSetup` ใช้ `384`; ยังไม่เคยวัดขนาดจริงกับ `ArduinoJson` | **ยังเปิด** |
@@ -94,7 +73,7 @@
 
 1. **ก่อนใช้กับรถจริง:** N11, N12, และ H2 (ยืนยันบนฮาร์ดแวร์ทั้งหมด), การป้องกันขั้วกลับ/LI (ดู `docs/HARDWARE_PINS.md`)
 2. **ความปลอดภัยของ OTA:** N1 (variant guard), H5/N3 (sha256 บังคับ + signature)
-3. **ความปลอดภัยของการตั้งค่า:** ~~N4 (ช่องทาง token), N5 (รีเซ็ต)~~ แก้แล้วด้วย OTG (ดูหัวข้อ "อัปเดต 2026-12-29") · N6 (เข้ารหัส) ยังเปิด
+3. **ความปลอดภัยของการตั้งค่า:** N4 (ช่องทาง token), N5 (รีเซ็ต), N6 (เข้ารหัส)
 4. **ความเสถียร:** M7 (format อัตโนมัติ), M9 (whitelist), N7, N8
 5. **ประสบการณ์ใช้งาน:** M8 (polling), แถบ DEMO ในหน้าเว็บ (ข้อมูล `demo` มีใน `/api/status` แล้ว), ข้อความแจ้งเตือนแบต (N10 ในคู่มือ)
 6. **Repo/Release:** M5, M6, N9

@@ -1,0 +1,917 @@
+package com.motorboy.ecu.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.motorboy.ecu.data.DemoEcuBackend
+import com.motorboy.ecu.data.EcuBackend
+import com.motorboy.ecu.data.HardwareEcuBackend
+import com.motorboy.ecu.domain.ChecksumEngine
+import com.motorboy.ecu.domain.HealthEvaluator
+import com.motorboy.ecu.hardware.CredentialStore
+import com.motorboy.ecu.hardware.EcuApiClient
+import com.motorboy.ecu.hardware.EcuHttpException
+import com.motorboy.ecu.hardware.EcuNetwork
+import com.motorboy.ecu.hardware.HapticEngine
+import com.motorboy.ecu.hardware.OtaManager
+import com.motorboy.ecu.hardware.WifiConnector
+import com.motorboy.ecu.model.AppMode
+import com.motorboy.ecu.model.ChecksumAlgo
+import com.motorboy.ecu.model.ChecksumReport
+import com.motorboy.ecu.model.CueSeverity
+import com.motorboy.ecu.model.CueStripState
+import com.motorboy.ecu.model.DemoConfig
+import com.motorboy.ecu.model.DemoHeartbeatMode
+import com.motorboy.ecu.model.DtcCode
+import com.motorboy.ecu.model.EcuJobInfo
+import com.motorboy.ecu.model.EcuStatus
+import com.motorboy.ecu.model.HealthCheckItem
+import com.motorboy.ecu.model.LinkVisualState
+import com.motorboy.ecu.model.LiveMapChannel
+import com.motorboy.ecu.model.LiveTelemetry
+import com.motorboy.ecu.model.OtaInfo
+import com.motorboy.ecu.model.SavedFileKind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+enum class MainTab { GARAGE, DIAGNOSTICS, DEVICE }
+
+data class MotorBoyUiState(
+    val activeTab: MainTab = MainTab.GARAGE,
+    val mode: AppMode = AppMode.DEMO,
+    val demoConfig: DemoConfig = DemoConfig(),
+    val hasCredentials: Boolean = false,
+    val savedSsid: String = "",
+    val wifiState: WifiConnector.State? = null,
+    val wifiDetail: String = "",
+    val setupBusy: Boolean = false,
+    val setupMessage: String = "กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU (เช่น ABCD-EFGH หรือ DEMO2026)",
+    val status: EcuStatus = EcuStatus(),
+    val live: LiveTelemetry = LiveTelemetry(),
+    val linkVisual: LinkVisualState = LinkVisualState.IDLE,
+    val cueState: CueStripState = CueStripState(),
+    val fileName: String = "",
+    val fileSizeBytes: Long = 0L,
+    val fileOk: Boolean = false,
+    val sumOk: Boolean = false,
+    val checksumAlgo: ChecksumAlgo = ChecksumAlgo.AUTO,
+    val checksumReport: ChecksumReport? = null,
+    val checksumNote: String = "",
+    val fileNote: String = "ยังไม่ได้เลือกไฟล์ (รองรับ 32–384 KB)",
+    val dtcCodes: List<DtcCode> = emptyList(),
+    val dtcRead: Boolean = false,
+    val dtcLastRead: String = "ยังไม่ได้อ่าน",
+    val healthScanning: Boolean = false,
+    val healthProgressPct: Int = 0,
+    val healthSampleCount: Int = 0,
+    val healthResults: List<HealthCheckItem> = emptyList(),
+    val liveMapChannels: List<LiveMapChannel> = emptyList(),
+    val otaInfo: OtaInfo = OtaInfo(),
+    val otaRunning: Boolean = false,
+    val otaPct: Int = 0,
+    val otaMessage: String = "",
+    val showJobCard: Boolean = false,
+    val busyConnect: Boolean = false,
+    val busyDump: Boolean = false,
+    val busyChecksum: Boolean = false,
+    val busyDtc: Boolean = false,
+    val toastMessage: String? = null
+) {
+    val carVoltage: Float?
+        get() = if (status.link.ecu && live.ecu && live.ageMs <= 2500L) live.bat else null
+
+    val isCarBatteryCritical: Boolean
+        get() = carVoltage != null && carVoltage!! <= 11.5f
+
+    val isAnyJobRunning: Boolean
+        get() = status.job.isRunning || otaRunning
+
+    val nextBeaconStep: Int
+        get() = when {
+            isAnyJobRunning -> 0
+            !status.link.ecu -> 1
+            !fileOk -> 3
+            !sumOk -> 4
+            !isCarBatteryCritical -> 5
+            else -> 0
+        }
+}
+
+class MotorBoyViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val ctx = application.applicationContext
+    private val apiClient = EcuApiClient(ctx)
+    private val demoBackend = DemoEcuBackend(apiClient)
+    private val hardwareBackend = HardwareEcuBackend(apiClient)
+    private val otaManager = OtaManager(ctx)
+    val haptics = HapticEngine(ctx)
+
+    private var wifiConnector: WifiConnector? = null
+    private var setupConnector: WifiConnector? = null
+    private var toastJob: Job? = null
+    private var scanJob: Job? = null
+
+    private var realPhonePct: Int? = null
+    private var realPhoneCharging: Boolean = false
+    private var liveSeq: Long = 0L
+    private var linkFailStreak: Int = 0
+    private var prevJob: EcuJobInfo? = null
+    private var showJobUntilMs: Long = 0L
+    private var lastMilestoneStage: String = ""
+    private var lastMilestonePct: Int = 0
+
+    private val _uiState = MutableStateFlow(initialState())
+    val uiState: StateFlow<MotorBoyUiState> = _uiState.asStateFlow()
+
+    private fun backend(): EcuBackend =
+        if (_uiState.value.mode == AppMode.DEMO) demoBackend else hardwareBackend
+
+    private fun initialState(): MotorBoyUiState {
+        val creds = CredentialStore.load(ctx)
+        val initialMode = CredentialStore.loadPreferredMode(ctx)
+        if (creds != null) EcuNetwork.token = creds.token
+        return MotorBoyUiState(
+            mode = initialMode,
+            hasCredentials = creds != null,
+            savedSsid = creds?.ssid.orEmpty(),
+            otaInfo = otaManager.info()
+        )
+    }
+
+    init {
+        refreshClockCue()
+        startPollingLoops()
+        if (_uiState.value.mode == AppMode.HARDWARE && _uiState.value.hasCredentials) {
+            connectHardwareWifi()
+        }
+    }
+
+    private fun startPollingLoops() {
+        // 500ms status polling
+        viewModelScope.launch {
+            while (isActive) {
+                pollStatusOnce()
+                delay(500)
+            }
+        }
+        // 260ms live telemetry polling
+        viewModelScope.launch {
+            while (isActive) {
+                pollLiveOnce()
+                delay(260)
+            }
+        }
+        // 30s clock cue check
+        viewModelScope.launch {
+            while (isActive) {
+                refreshClockCue()
+                delay(30_000)
+            }
+        }
+    }
+
+    private suspend fun pollStatusOnce() {
+        val state = _uiState.value
+        if (state.mode == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
+            return
+        }
+        try {
+            val s = backend().getStatus()
+            linkFailStreak = 0
+            val linkVis = if (s.link.ecu && s.link.ageMs < 2500L) LinkVisualState.OK else LinkVisualState.SEEK
+            val prev = prevJob
+            val job = s.job
+            if (prev != null && prev.isRunning && !job.isRunning) {
+                onJobFinished(job)
+            }
+            prevJob = job
+            if (job.isRunning) {
+                checkMilestoneHaptics(job.pct, job.stage.ifBlank { job.kind })
+            }
+            val nowMs = System.currentTimeMillis()
+            val showCard = job.isRunning || state.otaRunning || nowMs < showJobUntilMs
+
+            _uiState.update { cur ->
+                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, cur.live, s.link.ecu, linkVis)
+                cur.copy(
+                    status = s,
+                    linkVisual = linkVis,
+                    cueState = updatedCue,
+                    showJobCard = showCard
+                )
+            }
+        } catch (e: EcuHttpException) {
+            if (e.statusCode == 403) {
+                _uiState.update {
+                    it.copy(
+                        linkVisual = LinkVisualState.LOST,
+                        cueState = buildCueState(it.cueState, it.demoConfig, it.live, false, LinkVisualState.LOST)
+                    )
+                }
+                showToast("Token ไม่ถูกต้อง (403) กรุณาตั้งค่ากล่องใหม่")
+            }
+        } catch (_: Exception) {
+            linkFailStreak++
+            if (linkFailStreak >= 3) {
+                _uiState.update {
+                    it.copy(
+                        linkVisual = LinkVisualState.LOST,
+                        cueState = buildCueState(it.cueState, it.demoConfig, it.live, false, LinkVisualState.LOST)
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun pollLiveOnce() {
+        val state = _uiState.value
+        if (state.mode == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
+            return
+        }
+        try {
+            val l = backend().getLive(liveSeq)
+            liveSeq = l.seq
+            _uiState.update { cur ->
+                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, l, cur.status.link.ecu, cur.linkVisual)
+                cur.copy(live = l, cueState = updatedCue)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun checkMilestoneHaptics(pct: Int, stage: String) {
+        if (stage != lastMilestoneStage || pct < lastMilestonePct) {
+            lastMilestonePct = 0
+            lastMilestoneStage = stage
+        }
+        listOf(25, 50, 75, 100).forEach { threshold ->
+            if (lastMilestonePct < threshold && pct >= threshold) {
+                haptics.playMilestone(threshold)
+            }
+        }
+        lastMilestonePct = pct
+    }
+
+    private fun onJobFinished(job: EcuJobInfo) {
+        showJobUntilMs = System.currentTimeMillis() + 8000L
+        if (job.state == "done") {
+            haptics.play(HapticEngine.Pattern.TICK_100)
+            showToast(job.msg.ifBlank { "เสร็จสิ้น" })
+            viewModelScope.launch {
+                if (job.kind == "dump") {
+                    runCatching { backend().setLiveMode(true) }
+                } else {
+                    delay(2200)
+                    runCatching { backend().connectEcu() }
+                }
+            }
+        } else {
+            haptics.play(HapticEngine.Pattern.FAIL)
+            showToast(job.msg.ifBlank { if (job.state == "aborted") "ยกเลิกแล้ว" else "ล้มเหลว" })
+            if (job.kind == "dump") {
+                viewModelScope.launch { runCatching { backend().setLiveMode(true) } }
+            }
+        }
+    }
+
+    private fun buildCueState(
+        base: CueStripState,
+        demoCfg: DemoConfig,
+        live: LiveTelemetry,
+        ecuConnected: Boolean,
+        linkVis: LinkVisualState
+    ): CueStripState {
+        val carV = if (ecuConnected && live.ecu && live.ageMs <= 2500L) live.bat else null
+        val (carSev, carLbl) = when {
+            carV == null -> CueSeverity.IDLE to "ยังไม่มีข้อมูลแบตรถ"
+            carV <= 11.5f -> CueSeverity.CRIT to "แบตรถวิกฤต ห้ามแฟลช (${"%.1f".format(carV)} V)"
+            carV > 12.1f -> CueSeverity.OK to "แบตรถพร้อม (${"%.1f".format(carV)} V)"
+            else -> CueSeverity.WARN to "แบตรถเริ่มต่ำ (${"%.1f".format(carV)} V)"
+        }
+
+        val phonePct = if (_uiState.value.mode == AppMode.DEMO && demoCfg.phonePctOverride != null) {
+            demoCfg.phonePctOverride
+        } else {
+            realPhonePct
+        }
+        val (phoneSev, phoneLbl) = when {
+            phonePct == null -> CueSeverity.IDLE to "ยังไม่ทราบแบตมือถือ"
+            phonePct > 35 -> CueSeverity.OK to "แบตมือถือพร้อม ($phonePct%)"
+            phonePct > 15 -> CueSeverity.WARN to "แบตมือถือเริ่มต่ำ ($phonePct%)"
+            else -> CueSeverity.CRIT to "แบตมือถือวิกฤต ($phonePct%)"
+        }
+
+        val (linkSev, linkLbl) = when (linkVis) {
+            LinkVisualState.IDLE -> CueSeverity.IDLE to "ยังไม่เชื่อมต่อ"
+            LinkVisualState.SEEK -> CueSeverity.SEEK to "กำลังจับสัญญาณ"
+            LinkVisualState.OK -> CueSeverity.OK to "ท่อข้อมูลเสถียร"
+            LinkVisualState.LOST -> CueSeverity.WARN to "สัญญาณหลุด"
+        }
+
+        val night = if (_uiState.value.mode == AppMode.DEMO && demoCfg.nightOverride != null) {
+            demoCfg.nightOverride
+        } else {
+            val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            h >= 23 || h < 5
+        }
+        val (clockSev, clockLbl) = if (night) {
+            CueSeverity.NIGHT to "ดึกแล้ว ระวังความล้า"
+        } else {
+            CueSeverity.IDLE to "เวลาปกติ"
+        }
+
+        return base.copy(
+            clockSeverity = clockSev,
+            clockLabel = clockLbl,
+            carSeverity = carSev,
+            carLabel = carLbl,
+            phoneSeverity = phoneSev,
+            phoneLabel = phoneLbl,
+            linkSeverity = linkSev,
+            linkLabel = linkLbl,
+            carVoltage = carV,
+            phonePct = phonePct,
+            phoneCharging = realPhoneCharging,
+            isNight = night
+        )
+    }
+
+    private fun refreshClockCue() {
+        _uiState.update { cur ->
+            cur.copy(
+                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
+            )
+        }
+    }
+
+    fun updatePhoneBattery(pct: Int, charging: Boolean) {
+        realPhonePct = pct
+        realPhoneCharging = charging
+        _uiState.update { cur ->
+            cur.copy(
+                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
+            )
+        }
+    }
+
+    fun selectTab(tab: MainTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+        if (tab == MainTab.DIAGNOSTICS && _uiState.value.liveMapChannels.isEmpty()) {
+            loadLiveMap()
+        }
+    }
+
+    fun switchMode(mode: AppMode) {
+        if (_uiState.value.mode == mode) return
+        CredentialStore.savePreferredMode(ctx, mode)
+        liveSeq = 0L
+        linkFailStreak = 0
+        if (mode == AppMode.DEMO) {
+            wifiConnector?.disconnect()
+            _uiState.update {
+                it.copy(
+                    mode = AppMode.DEMO,
+                    wifiState = null,
+                    linkVisual = LinkVisualState.IDLE,
+                    status = EcuStatus(),
+                    live = LiveTelemetry(),
+                    fileOk = false,
+                    sumOk = false,
+                    checksumReport = null,
+                    checksumNote = "",
+                    fileNote = "ยังไม่ได้เลือกไฟล์ (รองรับ 32–384 KB)"
+                )
+            }
+            showToast("สลับเป็นโหมดจำลอง (Demo Simulator)")
+        } else {
+            _uiState.update {
+                it.copy(
+                    mode = AppMode.HARDWARE,
+                    linkVisual = LinkVisualState.IDLE,
+                    status = EcuStatus(),
+                    live = LiveTelemetry(),
+                    fileOk = false,
+                    sumOk = false,
+                    checksumReport = null,
+                    checksumNote = "",
+                    fileNote = "ยังไม่ได้เลือกไฟล์ (รองรับ 32–384 KB)"
+                )
+            }
+            if (_uiState.value.hasCredentials) {
+                connectHardwareWifi()
+            } else {
+                showToast("กรอกรหัสตั้งค่ากล่องครั้งแรกในแท็บ กล่อง & OTA")
+            }
+        }
+    }
+
+    fun updateDemoConfig(transform: (DemoConfig) -> DemoConfig) {
+        val next = transform(_uiState.value.demoConfig)
+        demoBackend.updateDemoConfig(next)
+        _uiState.update { cur ->
+            cur.copy(
+                demoConfig = next,
+                cueState = buildCueState(cur.cueState, next, cur.live, cur.status.link.ecu, cur.linkVisual)
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ Actions
+    fun connectEcu() {
+        if (_uiState.value.busyConnect || _uiState.value.isAnyJobRunning) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyConnect = true, linkVisual = LinkVisualState.SEEK) }
+            try {
+                if (_uiState.value.mode == AppMode.HARDWARE && _uiState.value.wifiState != WifiConnector.State.CONNECTED) {
+                    connectHardwareWifi()
+                    return@launch
+                }
+                backend().connectEcu()
+                haptics.play(HapticEngine.Pattern.OK)
+                showToast("เชื่อมต่อ ECU แล้ว")
+                pollStatusOnce()
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "เชื่อมต่อ ECU ไม่สำเร็จ")
+            } finally {
+                _uiState.update { it.copy(busyConnect = false) }
+            }
+        }
+    }
+
+    fun startDump() {
+        if (_uiState.value.busyDump || _uiState.value.isAnyJobRunning) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyDump = true) }
+            try {
+                backend().startDump()
+                showJobUntilMs = System.currentTimeMillis() + 8000L
+                lastMilestonePct = 0
+                lastMilestoneStage = ""
+                showToast("เริ่มดูดไฟล์ Flash")
+                pollStatusOnce()
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "เริ่มดูดไฟล์ไม่สำเร็จ")
+            } finally {
+                _uiState.update { it.copy(busyDump = false) }
+            }
+        }
+    }
+
+    fun uploadBinFromUri(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val (name, bytes) = withContext(Dispatchers.IO) {
+                    var resolvedName = "firmware.bin"
+                    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) resolvedName = c.getString(idx) ?: resolvedName
+                        }
+                    }
+                    val data = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("อ่านไฟล์ไม่ได้")
+                    resolvedName to data
+                }
+                uploadBinBytes(name, bytes)
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "อัปโหลดไฟล์ไม่สำเร็จ")
+            }
+        }
+    }
+
+    fun loadDemoSampleBin(corrupted: Boolean) {
+        val bytes = ChecksumEngine.createSampleImage(256, corrupted = corrupted)
+        val name = if (corrupted) "Honda_256KB_bad_checksum.bin" else "Honda_256KB_stock.bin"
+        viewModelScope.launch { uploadBinBytes(name, bytes) }
+    }
+
+    private suspend fun uploadBinBytes(name: String, bytes: ByteArray) {
+        val kb = bytes.size / 1024
+        if (!ChecksumEngine.isSizeSupported(bytes.size)) {
+            haptics.play(HapticEngine.Pattern.WARN)
+            showToast("ขนาด $kb KB ไม่รองรับ (รองรับ 32–384 KB)")
+            return
+        }
+        _uiState.update { it.copy(fileNote = "กำลังอัปโหลด $name …") }
+        try {
+            val (size, sizeKb) = backend().uploadBin(name, bytes)
+            haptics.play(HapticEngine.Pattern.OK)
+            _uiState.update {
+                it.copy(
+                    fileName = name,
+                    fileSizeBytes = size,
+                    fileOk = true,
+                    sumOk = false,
+                    checksumReport = null,
+                    checksumNote = "",
+                    fileNote = "$name · $sizeKb KB (Auto-Detect)"
+                )
+            }
+            showToast("รับไฟล์ $sizeKb KB แล้ว ตรวจ Checksum ต่อได้เลย")
+            pollStatusOnce()
+        } catch (e: Exception) {
+            haptics.play(HapticEngine.Pattern.WARN)
+            _uiState.update {
+                it.copy(fileOk = false, sumOk = false, fileNote = "อัปโหลดไม่สำเร็จ")
+            }
+            showToast(e.message ?: "อัปโหลดไม่สำเร็จ")
+        }
+    }
+
+    fun setChecksumAlgo(algo: ChecksumAlgo) {
+        _uiState.update { it.copy(checksumAlgo = algo) }
+        if (_uiState.value.fileOk) {
+            runChecksum(fix = false)
+        }
+    }
+
+    fun runChecksum(fix: Boolean) {
+        if (_uiState.value.busyChecksum || !_uiState.value.fileOk || _uiState.value.isAnyJobRunning) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyChecksum = true) }
+            try {
+                val r = backend().checksum(fix = fix, algo = _uiState.value.checksumAlgo)
+                val algoTag = if (r.algo == "none") "" else " (${r.algo})"
+                val note = when {
+                    !r.sizeOk -> "ขนาดไฟล์ไม่รองรับ"
+                    r.valid && r.fixed -> "ซ่อม Checksum$algoTag แล้ว ผ่านการตรวจ"
+                    r.valid -> "Checksum$algoTag ผ่านอยู่แล้ว"
+                    else -> "Checksum ยังไม่ผ่าน"
+                }
+                haptics.play(if (r.valid) HapticEngine.Pattern.OK else HapticEngine.Pattern.WARN)
+                _uiState.update {
+                    it.copy(sumOk = r.valid, checksumReport = r, checksumNote = note)
+                }
+                showToast(note)
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "ตรวจ Checksum ล้มเหลว")
+            } finally {
+                _uiState.update { it.copy(busyChecksum = false) }
+            }
+        }
+    }
+
+    fun startFlash(recovery: Boolean) {
+        viewModelScope.launch {
+            try {
+                backend().startFlash(recovery)
+                showJobUntilMs = System.currentTimeMillis() + 8000L
+                lastMilestonePct = 0
+                lastMilestoneStage = ""
+                showToast(
+                    if (recovery) "เริ่มกู้ชีพกล่อง (Safe-Speed)" else "เริ่มแฟลช ห้ามถอดไฟ"
+                )
+                pollStatusOnce()
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.FAIL)
+                showToast(e.message ?: "เริ่มแฟลชไม่สำเร็จ")
+            }
+        }
+    }
+
+    fun abortJob() {
+        viewModelScope.launch {
+            try {
+                backend().abortJob()
+                showToast("ส่งคำสั่งยกเลิกแล้ว")
+                pollStatusOnce()
+            } catch (e: Exception) {
+                showToast(e.message ?: "ยกเลิกไม่สำเร็จ")
+            }
+        }
+    }
+
+    fun saveFile(kind: SavedFileKind) {
+        viewModelScope.launch {
+            try {
+                val where = backend().saveFileToDownloads(kind)
+                haptics.play(HapticEngine.Pattern.OK)
+                showToast("บันทึกแล้ว: $where")
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast("บันทึกไฟล์ไม่สำเร็จ: ${e.message}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ DTC
+    fun readDtc() {
+        if (_uiState.value.busyDtc) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyDtc = true) }
+            try {
+                val codes = backend().readDtc()
+                val stamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                _uiState.update {
+                    it.copy(dtcCodes = codes, dtcRead = true, dtcLastRead = "อ่านเมื่อ $stamp")
+                }
+                showToast(if (codes.isEmpty()) "ไม่พบรหัสข้อผิดพลาด" else "พบ ${codes.size} รหัส")
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "อ่าน DTC ไม่สำเร็จ")
+            } finally {
+                _uiState.update { it.copy(busyDtc = false) }
+            }
+        }
+    }
+
+    fun clearDtc() {
+        if (_uiState.value.busyDtc) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyDtc = true) }
+            try {
+                backend().clearDtc()
+                haptics.play(HapticEngine.Pattern.OK)
+                _uiState.update { it.copy(dtcCodes = emptyList()) }
+                showToast("ลบ DTC แล้ว")
+            } catch (e: Exception) {
+                haptics.play(HapticEngine.Pattern.WARN)
+                showToast(e.message ?: "ลบ DTC ไม่สำเร็จ")
+            } finally {
+                _uiState.update { it.copy(busyDtc = false) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Health Scan (10s)
+    fun startHealthScan() {
+        if (_uiState.value.healthScanning) return
+        val s = _uiState.value.status
+        if (!s.link.ecu) {
+            showToast("ต้องเชื่อมต่อ ECU ก่อนเริ่มสแกน")
+            return
+        }
+        val ok0 = s.link.okCount
+        val err0 = s.link.errCount
+        val samples = mutableListOf<LiveTelemetry>()
+
+        _uiState.update {
+            it.copy(healthScanning = true, healthProgressPct = 0, healthSampleCount = 0)
+        }
+        showToast("เริ่มเก็บข้อมูลเซ็นเซอร์ 10 วินาที")
+
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            val t0 = System.currentTimeMillis()
+            while (isActive) {
+                val elapsed = System.currentTimeMillis() - t0
+                val pct = (elapsed / 100L).toInt().coerceIn(0, 100)
+                val live = _uiState.value.live
+                if (_uiState.value.status.link.ecu && live.ecu) {
+                    samples += live
+                }
+                _uiState.update {
+                    it.copy(healthProgressPct = pct, healthSampleCount = samples.size)
+                }
+                if (elapsed >= 10_000L) break
+                delay(300)
+            }
+            val endStatus = runCatching { backend().getStatus() }.getOrElse { _uiState.value.status }
+            val results = HealthEvaluator.evaluate(
+                samples = samples,
+                okDelta = (endStatus.link.okCount - ok0).coerceAtLeast(0),
+                errDelta = (endStatus.link.errCount - err0).coerceAtLeast(0)
+            )
+            val faultCount = results.count { it.status == com.motorboy.ecu.model.HealthStatus.FAULT }
+            haptics.play(if (faultCount > 0) HapticEngine.Pattern.WARN else HapticEngine.Pattern.OK)
+            _uiState.update {
+                it.copy(
+                    healthScanning = false,
+                    healthProgressPct = 100,
+                    healthResults = results
+                )
+            }
+            showToast("สแกนเสร็จ (${samples.size} ตัวอย่าง)")
+        }
+    }
+
+    // ------------------------------------------------------------------ Live Map
+    fun loadLiveMap() {
+        viewModelScope.launch {
+            runCatching { backend().getLiveMap() }
+                .onSuccess { list -> _uiState.update { it.copy(liveMapChannels = list) } }
+        }
+    }
+
+    fun updateLiveMapChannel(channel: LiveMapChannel) {
+        val next = _uiState.value.liveMapChannels.map { if (it.key == channel.key) channel else it }
+        _uiState.update { it.copy(liveMapChannels = next) }
+        viewModelScope.launch {
+            runCatching { backend().saveLiveMap(next) }
+                .onSuccess { showToast("บันทึก Map ช่อง ${channel.label} แล้ว") }
+                .onFailure { showToast("บันทึก Map ไม่สำเร็จ: ${it.message}") }
+        }
+    }
+
+    // ------------------------------------------------------------------ Hardware Wi-Fi & Setup
+    fun connectHardwareWifi() {
+        val creds = CredentialStore.load(ctx) ?: return
+        EcuNetwork.token = creds.token
+        wifiConnector?.disconnect()
+        val conn = WifiConnector(ctx, creds.ssid, creds.pass, hidden = true)
+        wifiConnector = conn
+        conn.connect { st, detail ->
+            _uiState.update { it.copy(wifiState = st, wifiDetail = detail) }
+            when (st) {
+                WifiConnector.State.CONNECTED -> {
+                    showToast("เชื่อม Wi-Fi กล่อง $detail แล้ว")
+                    viewModelScope.launch { pollStatusOnce() }
+                }
+                WifiConnector.State.LOST -> showToast("Wi-Fi กล่องหลุด ($detail)")
+                WifiConnector.State.FAILED -> showToast("เชื่อม Wi-Fi ไม่สำเร็จ ($detail)")
+                WifiConnector.State.CONNECTING -> Unit
+            }
+        }
+    }
+
+    fun provisionFirstTime(rawCode: String) {
+        val code = rawCode.trim()
+        if (code.length < 6) {
+            _uiState.update { it.copy(setupMessage = "รหัสสั้นเกินไป (ต้อง ≥ 6 ตัวอักษร)") }
+            return
+        }
+        if (_uiState.value.setupBusy) return
+        _uiState.update {
+            it.copy(setupBusy = true, setupMessage = "กำลังเชื่อม Wi-Fi ชั่วคราว MB-SETUP…")
+        }
+        setupConnector?.disconnect()
+        val setupNet = WifiConnector(ctx, "MB-SETUP", "", hidden = false)
+        setupConnector = setupNet
+        setupNet.connect { st, detail ->
+            when (st) {
+                WifiConnector.State.CONNECTING -> Unit
+                WifiConnector.State.CONNECTED -> {
+                    if (_uiState.value.setupBusy) {
+                        viewModelScope.launch {
+                            try {
+                                val creds = apiClient.provisionSetup(code)
+                                CredentialStore.save(ctx, creds)
+                                CredentialStore.savePreferredMode(ctx, AppMode.HARDWARE)
+                                EcuNetwork.token = creds.token
+                                setupNet.disconnect()
+                                _uiState.update {
+                                    it.copy(
+                                        setupBusy = false,
+                                        hasCredentials = true,
+                                        savedSsid = creds.ssid,
+                                        mode = AppMode.HARDWARE,
+                                        setupMessage = "ตั้งค่าสำเร็จ กำลังสลับเชื่อม Wi-Fi กล่อง…"
+                                    )
+                                }
+                                showToast("ตั้งค่ากล่องสำเร็จ")
+                                delay(1200)
+                                connectHardwareWifi()
+                            } catch (e: Exception) {
+                                setupNet.disconnect()
+                                _uiState.update {
+                                    it.copy(
+                                        setupBusy = false,
+                                        setupMessage = "ตั้งค่าไม่สำเร็จ: ${e.message}"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                WifiConnector.State.LOST, WifiConnector.State.FAILED -> {
+                    if (_uiState.value.setupBusy) {
+                        _uiState.update {
+                            it.copy(
+                                setupBusy = false,
+                                setupMessage = "เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearCredentials() {
+        wifiConnector?.disconnect()
+        CredentialStore.clear(ctx)
+        EcuNetwork.token = ""
+        _uiState.update {
+            it.copy(
+                hasCredentials = false,
+                savedSsid = "",
+                wifiState = null,
+                setupMessage = "ลบการจับคู่เดิมแล้ว กรอกรหัสใหม่เพื่อตั้งค่ากล่อง"
+            )
+        }
+        showToast("ล้างข้อมูลจับคู่กล่องแล้ว")
+    }
+
+    // ------------------------------------------------------------------ Dual-OTA
+    fun saveOtaManifestUrl(url: String) {
+        CredentialStore.saveOtaUrl(ctx, url)
+        _uiState.update { it.copy(otaInfo = otaManager.info()) }
+        showToast("บันทึก URL อัปเดต OTA แล้ว")
+    }
+
+    fun checkOta() {
+        if (_uiState.value.otaRunning) return
+        _uiState.update { it.copy(otaRunning = true, otaPct = 0, showJobCard = true) }
+        viewModelScope.launch {
+            otaManager.checkAndDownload { ev ->
+                handleOtaEvent(ev)
+            }
+        }
+    }
+
+    fun pushOta() {
+        if (_uiState.value.otaRunning || _uiState.value.isAnyJobRunning) return
+        _uiState.update { it.copy(otaRunning = true, otaPct = 0, showJobCard = true) }
+        viewModelScope.launch {
+            otaManager.pushToEcu { ev ->
+                handleOtaEvent(ev)
+            }
+        }
+    }
+
+    private fun handleOtaEvent(ev: com.motorboy.ecu.model.OtaEvent) {
+        when (ev.phase) {
+            "done", "error" -> {
+                showJobUntilMs = System.currentTimeMillis() + 6000L
+                val isDone = ev.phase == "done"
+                if (isDone) haptics.play(HapticEngine.Pattern.TICK_100) else haptics.play(HapticEngine.Pattern.FAIL)
+                _uiState.update {
+                    it.copy(
+                        otaRunning = false,
+                        otaPct = if (isDone) 100 else ev.pct,
+                        otaMessage = ev.msg,
+                        otaInfo = otaManager.info()
+                    )
+                }
+                showToast(ev.msg)
+            }
+            else -> {
+                _uiState.update {
+                    it.copy(
+                        otaRunning = true,
+                        otaPct = ev.pct,
+                        otaMessage = ev.msg,
+                        otaInfo = otaManager.info()
+                    )
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Assistant & Toast
+    fun onAssistantClick() {
+        haptics.play(HapticEngine.Pattern.HOLD)
+        val s = _uiState.value
+        val hint = when {
+            s.isAnyJobRunning -> "กำลังทำงาน ห้ามถอดไฟหรือปิดแอป"
+            !s.status.link.ecu -> "เริ่มจากกด \"เชื่อมต่อกล่อง\""
+            s.isCarBatteryCritical -> "แบตรถต่ำเกินไป ชาร์จก่อนแล้วค่อยแฟลช"
+            s.status.files.backupBytes == 0L -> "แนะนำให้ดูดไฟล์เดิมเก็บไว้ก่อนแฟลช"
+            !s.fileOk -> "เลือกไฟล์ .BIN ที่จะแฟลช"
+            !s.sumOk -> "กด \"ตรวจเช็ก/ซ่อม Checksum\" ก่อน"
+            else -> "พร้อมแล้ว กดค้างที่ \"แฟลชลงกล่อง\""
+        }
+        val cueParts = buildList {
+            if (s.cueState.carSeverity == CueSeverity.CRIT) add("แบตรถวิกฤต ห้ามแฟลช")
+            else if (s.cueState.carSeverity == CueSeverity.WARN) add("แบตรถเริ่มต่ำ")
+            if (s.cueState.phoneSeverity == CueSeverity.CRIT) add("แบตมือถือวิกฤต")
+            if (s.cueState.isNight) add("ดึกแล้ว พักสายตาสักครู่")
+        }
+        val full = if (cueParts.isEmpty()) hint else "$hint (${cueParts.joinToString(" / ")})"
+        showToast(full)
+    }
+
+    fun showToast(message: String) {
+        toastJob?.cancel()
+        _uiState.update { it.copy(toastMessage = message.lineSequence().firstOrNull().orEmpty()) }
+        toastJob = viewModelScope.launch {
+            delay(3000L)
+            _uiState.update { it.copy(toastMessage = null) }
+        }
+    }
+
+    override fun onCleared() {
+        wifiConnector?.disconnect()
+        setupConnector?.disconnect()
+        super.onCleared()
+    }
+}

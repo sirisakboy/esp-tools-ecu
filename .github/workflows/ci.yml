@@ -106,16 +106,7 @@ jobs:
           java-version: "17"
       - name: Assemble debug APK
         working-directory: ecu_src/Android_App_Kotlin
-        run: |
-          set +e
-          ./gradlew --no-daemon assembleDebug 2>&1 | tee /tmp/gradle.log
-          rc=${PIPESTATUS[0]}
-          # surface compile errors through check-run annotations (job logs are hard to reach)
-          grep -E "^(e: |error:|FAILURE:|\* What went wrong|\* Where:|Caused by:|Execution failed for)" /tmp/gradle.log | head -40 | while IFS= read -r line; do
-            safe="${line//%/X}"
-            echo "::error::${safe:0:180}"
-          done
-          exit $rc
+        run: ./gradlew --no-daemon assembleDebug
       - name: Upload debug APK (install on the phone)
         uses: actions/upload-artifact@v4
         with:

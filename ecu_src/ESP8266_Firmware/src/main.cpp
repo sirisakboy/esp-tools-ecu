@@ -4,7 +4,6 @@
 #include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
-#include <ESP8266mDNS.h>
 #include <LittleFS.h>
 #include <Updater.h>
 #include <ArduinoJson.h>
@@ -28,7 +27,6 @@ void (*FlashJob::hook)() = nullptr;
 bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
-static bool mdnsUp = false;  // mDNS "motorboy-<id>.local" advertised once the STA link is up
 
 // Demo build (-D MB_DEMO): see demoPoll() and the MB_DEMO blocks below.
 static const char* const DEMO_MSG = "โหมดจำลอง (DEMO): ไม่รองรับการอ่าน/เขียน ECU จริง";
@@ -166,22 +164,12 @@ static void handleStatic() {
 
 // ------------------------------------------------------------------ API
 static void apiStatus() {
-  DynamicJsonDocument d(1536);
-  d["ver"] = cfg::versionString();
+  DynamicJsonDocument d(1024);
+  d["ver"] = MOTORBOY_VERSION;
   d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
   d["heap"] = ESP.getFreeHeap();
   d["now"] = millis();
-  JsonObject w = d.createNestedObject("wifi");
-  w["mode"] = prov::modeName(prov::cur.wifiMode);
-  JsonObject wAp = w.createNestedObject("ap");
-  wAp["ssid"] = prov::cur.apSsid;
-  wAp["hidden"] = prov::cur.apHidden;
-  wAp["ip"] = WiFi.softAPIP().toString();
-  JsonObject wSta = w.createNestedObject("sta");
-  wSta["ssid"] = prov::cur.staSsid;
-  wSta["connected"] = WiFi.status() == WL_CONNECTED;
-  wSta["ip"] = WiFi.localIP().toString();
   JsonObject l = d.createNestedObject("link");
   l["ecu"] = ecuConnected;
   l["rtt"] = kline.stats.lastRtt;
@@ -345,7 +333,6 @@ static void apiAbort() {
 }
 
 static void apiDownload() {
-  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");  // file is being written mid-job
   String w = server.arg("f");
   const char* p = w == "dump" ? cfg::F_DUMP : (w == "backup" ? cfg::F_BACKUP : (w == "upload" ? cfg::F_UPLOAD : nullptr));
   if (!p) return sendErr(400, "ไม่รู้จักไฟล์");
@@ -510,231 +497,61 @@ static void livePoll() {
   }
 }
 
-// ------------------------------------------------------------------ OTG provisioning / service
-// UART0 stays on the USB pins until the K-Line transport takes it over (Serial.swap()).
-// A factory device (nothing in EEPROM) waits here forever: first-time setup is ONLY possible
-// through the USB port from the app (OTG). A provisioned device opens a short service window
-// at every boot so the app can reconfigure Wi-Fi or factory-reset with the current token.
-// Protocol: one JSON per line, see PROVISIONING_OTG.md at the repo root.
-static String otgBuf;
-
-static void otgSendDoc(JsonDocument& d) {
-  String s;
-  serializeJson(d, s);
-  Serial.print(s);
-  Serial.print('\n');
-  Serial.flush();
-}
-
-static void otgErr(const char* msg) {
-  StaticJsonDocument<160> d;
-  d["ok"] = false;
-  d["error"] = msg;
-  otgSendDoc(d);
-}
-
-static void otgEvt(const char* evt) {
-  StaticJsonDocument<192> d;
-  d["evt"] = evt;
-  d["proto"] = cfg::OTG_PROTO;
-  d["ver"] = cfg::versionString();
-  d["state"] = prov::ready ? "provisioned" : "unprovisioned";
-  otgSendDoc(d);
-}
-
-// true when a complete line is available in `line`
-static bool otgPollLine(String& line) {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\r') continue;
-    if (c == '\n') {
-      line = otgBuf;
-      otgBuf = "";
-      line.trim();
-      if (line.length()) return true;
-      continue;
-    }
-    if (otgBuf.length() < 600) otgBuf += c;
-  }
-  return false;
-}
-
-static void otgFillStatus(StaticJsonDocument<768>& d) {
-  d["ok"] = true;
-  d["proto"] = cfg::OTG_PROTO;
-  d["ver"] = cfg::versionString();
-  d["state"] = prov::ready ? "provisioned" : "unprovisioned";
-  d["mode"] = prov::modeName(prov::cur.wifiMode);
-  JsonObject ap = d.createNestedObject("ap");
-  ap["ssid"] = prov::cur.apSsid;
-  ap["hidden"] = prov::cur.apHidden;
-  ap["ip"] = "192.168.4.1";
-  JsonObject st = d.createNestedObject("sta");
-  st["ssid"] = prov::cur.staSsid;
-}
-
-static void otgHandleLine(const String& line) {
-  StaticJsonDocument<768> in;
-  if (deserializeJson(in, line) != DeserializationError::Ok) return otgErr("JSON ไม่ถูกต้อง");
-  const char* cmd = in["cmd"] | "";
-
-  if (!strcmp(cmd, "otg") || !strcmp(cmd, "ping") || !strcmp(cmd, "status")) {
-    StaticJsonDocument<768> d;
-    otgFillStatus(d);
-    if (strcmp(cmd, "status") != 0) d["evt"] = "otg";
-    otgSendDoc(d);
-    return;
-  }
-
-  if (!strcmp(cmd, "scan")) {
-    // the box searches for the user's Wi-Fi: the app shows the list to pick from
-    WiFi.mode(WIFI_STA);
-    WiFi.scanNetworks(true, true);
-    uint32_t t0 = millis();
-    int32_t n = WiFi.scanComplete();
-    while (n == WIFI_SCAN_RUNNING && millis() - t0 < cfg::SCAN_TIMEOUT_MS) {
-      delay(10);
-      n = WiFi.scanComplete();
-    }
-    WiFi.scanDelete();
-    if (n < 0) return otgErr("สแกน Wi-Fi ไม่สำเร็จ");
-    DynamicJsonDocument d(2048);
-    d["ok"] = true;
-    JsonArray arr = d.createNestedArray("networks");
-    for (int32_t i = 0; i < n && i < (int32_t)cfg::SCAN_MAX; i++) {
-      JsonObject net = arr.createNestedObject();
-      net["ssid"] = WiFi.SSID((uint8_t)i);
-      net["rssi"] = WiFi.RSSI((uint8_t)i);
-      net["ch"] = WiFi.channel((uint8_t)i);
-      net["auth"] = WiFi.encryptionType((uint8_t)i) != ENC_TYPE_NONE;
-    }
-    otgSendDoc(d);
-    return;
-  }
-
-  if (!strcmp(cmd, "provision")) {
-    if (prov::ready) {
-      // the box already belongs to someone: changing Wi-Fi needs the current app token
-      String tok = in["token"] | "";
-      if (!tokenEquals(tok)) return otgErr("token ไม่ถูกต้อง (ต้องใช้ token ปัจจุบันเพื่อแก้การตั้งค่า)");
-    }
-    JsonObject wf = in["wifi"];
-    prov::Secrets s;
-    if (prov::ready) s = prov::cur;  // keep everything the request does not override
-    uint8_t modeEnum = prov::ready ? (uint8_t)prov::cur.wifiMode : (uint8_t)prov::MODE_AUTO;
-    if (wf["mode"].is<const char*>() && !prov::modeFromName(wf["mode"] | "", modeEnum))
-      return otgErr("โหมด Wi-Fi ไม่ถูกต้อง (auto / ap / sta)");
-    s.wifiMode = modeEnum;
-    const char* apS = wf["ap_ssid"] | "";
-    const char* apP = wf["ap_pass"] | "";
-    if (strlen(apS)) s.apSsid = apS;
-    if (strlen(apP)) s.apPass = apP;
-    if (s.apSsid.length() == 0) s.apSsid = "MB-" + prov::randomHex(8);
-    if (s.apPass.length() == 0) s.apPass = prov::randomPass(16);
-    s.apHidden = wf["hidden"] | cfg::AP_HIDDEN_DEFAULT;
-    const char* stS = wf["sta_ssid"] | "";
-    const char* stP = wf["sta_pass"] | "";
-    if (strlen(stS)) s.staSsid = stS;
-    if (strlen(stP)) s.staPass = stP;
-    if (s.wifiMode == prov::MODE_AP) { s.staSsid = ""; s.staPass = ""; }  // AP-only: drop the STA config
-    if (s.wifiMode == prov::MODE_STA && s.staSsid.length() == 0)
-      return otgErr("ต้องระบุชื่อ Wi-Fi ที่จะให้กล่องเชื่อม (sta_ssid)");
-    if (!prov::ready) s.token = prov::randomHex(32);
-    if (!prov::saveSecrets(s)) return otgErr("ค่า Wi-Fi ไม่ถูกต้อง หรือบันทึกไม่สำเร็จ");
-    StaticJsonDocument<768> d;
-    otgFillStatus(d);
-    d["ap"]["pass"] = prov::cur.apPass;  // the app must store it: the AP password may be auto-generated
-    d["token"] = prov::cur.token;
-    d["reboot"] = true;
-    otgSendDoc(d);
-    delay(100);
-    ESP.restart();
-    return;
-  }
-
-  if (!strcmp(cmd, "factory_reset")) {
-    if (prov::ready) {
-      String tok = in["token"] | "";
-      if (!tokenEquals(tok)) return otgErr("token ไม่ถูกต้อง (การรีเซ็ตกล่องที่ตั้งค่าแล้วต้องใช้ token ปัจจุบัน)");
-    }
-    prov::wipe();
-    StaticJsonDocument<128> d;
-    d["ok"] = true;
-    d["reboot"] = true;
-    otgSendDoc(d);
-    delay(100);
-    ESP.restart();
-    return;
-  }
-
-  if (!strcmp(cmd, "exit")) {  // leave the service window and boot normally
-    StaticJsonDocument<128> d;
-    d["ok"] = true;
-    d["reboot"] = true;
-    otgSendDoc(d);
-    delay(100);
-    ESP.restart();
-    return;
-  }
-
-  otgErr("ไม่รู้จักคำสั่ง");
-}
-
-// Service loop. A factory device waits forever (it cannot do anything else yet); a provisioned
-// device returns after cfg::OTG_WINDOW_MS so normal boot can continue.
-static void otgService() {
-  otgBuf = "";
-  String line;
-  const bool waitForever = !prov::ready;
-  const uint32_t t0 = millis();
-  uint32_t lastEvt = 0;
-  for (;;) {
-    if (otgPollLine(line)) {  // provision / factory_reset / exit restart the device inside
-      otgHandleLine(line);
-      continue;
-    }
-    const uint32_t now = millis();
-    if (now - lastEvt >= 1000) { otgEvt("otg-ready"); lastEvt = now; }  // app may open the port late (most boards auto-reset on open)
-    if (!waitForever && now - t0 >= cfg::OTG_WINDOW_MS) return;  // nobody came: boot normally
-    yield();
-  }
-}
-
-// ------------------------------------------------------------------ Wi-Fi bring-up
-// Wi-Fi role chosen at OTG provisioning time:
-//   auto (default) = own AP + join the user's Wi-Fi (AP+STA): the app can always reach the box
-//                    over its own AP, while the box is ALSO reachable on the home network.
-//   ap             = own AP only (ตัวส่ง)
-//   sta            = join the user's Wi-Fi only (ตัวรับ)
+// ------------------------------------------------------------------ setup / loop
+// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
+// with the per-device SSID and password.
 static void setupWifi() {
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
-  const bool wantSta = prov::ready && prov::cur.wifiMode != prov::MODE_AP && prov::cur.staSsid.length() > 0;
-  const bool wantAp = prov::ready && prov::cur.wifiMode != prov::MODE_STA;
-  if (wantSta && wantAp) WiFi.mode(WIFI_AP_STA);
-  else if (wantSta) WiFi.mode(WIFI_STA);
-  else WiFi.mode(WIFI_AP);
-  if (wantAp) {
-    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-    WiFi.softAP(prov::cur.apSsid.c_str(), prov::cur.apPass.c_str(), cfg::WIFI_CHANNEL, prov::cur.apHidden, cfg::WIFI_MAX_CLIENTS);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  if (prov::ready) {
+    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
+  } else {
+    WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
   }
-  if (wantSta) WiFi.begin(prov::cur.staSsid.c_str(), prov::cur.staPass.c_str());
+}
+
+// ------------------------------------------------------------------ first-time setup (no token yet)
+static uint8_t setupFails = 0;  // wrong codes since boot; 5 wrong codes lock setup until restart
+
+static void apiSetupStatus() {
+  DynamicJsonDocument d(128);
+  d["provisioned"] = prov::ready;
+  d["setupPending"] = prov::setupPending();
+  sendJson(d);
+}
+
+static void apiSetup() {
+  if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
+  if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
+  if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
+  StaticJsonDocument<256> in;
+  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
+  String code = in["code"].as<String>();
+  if (!prov::codeMatches(code)) {
+    setupFails++;
+    return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
+  }
+  prov::Secrets s = prov::generate();
+  if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
+  LittleFS.remove(prov::kSetupFile);
+  DynamicJsonDocument d(384);
+  d["ok"] = true;
+  d["ssid"] = s.ssid;
+  d["pass"] = s.pass;
+  d["token"] = s.token;
+  sendJson(d);
+  rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
 }
 
 void setup() {
   Serial1.begin(115200);  // debug on GPIO2 (UART0 is used by K-Line)
-  Serial1.printf("\nMotorBoy ECU %s\n", cfg::versionString());
-  prov::loadSecrets();
-  // First-time setup and service/reset happen over the USB port (OTG from the app).
-  // UART0 is still on the USB pins here; kline.begin() below re-begins it at 10400 bps
-  // and swaps it to the K-Line pins, which ends USB communication until the next reboot.
-  Serial.begin(cfg::OTG_BAUD);
-  otgService();  // returns only when the window expired on a provisioned device
-  Serial.end();
+  Serial1.printf("\nMotorBoy ECU %s\n", MOTORBOY_VERSION);
   if (!LittleFS.begin()) {
     LittleFS.format();
     LittleFS.begin();
   }
+  prov::loadSecrets();
   liveData.load();
   setupWifi();
   kline.begin();
@@ -742,6 +559,8 @@ void setup() {
   FlashJob::batteryHook = jobBatteryOk;
 
   server.collectHeaders("X-MotorBoy-App");
+  server.on("/api/setup/status", HTTP_GET, apiSetupStatus);  // no token: needed before setup
+  server.on("/api/setup", HTTP_POST, apiSetup);
 
   route("/api/status", HTTP_GET, apiStatus);
   route("/api/live", HTTP_GET, apiLive);
@@ -766,16 +585,6 @@ void loop() {
   server.handleClient();
   job.step();
   if (!job.busy()) livePoll();
-  // Auto-detect: once the box has joined the user's Wi-Fi, advertise it there too
-  // (the app finds "motorboy-<id>.local"; the box's own AP needs no discovery).
-  if (!mdnsUp && prov::ready && prov::cur.wifiMode != prov::MODE_AP &&
-      prov::cur.staSsid.length() > 0 && WiFi.status() == WL_CONNECTED) {
-    String host = prov::cur.apSsid;
-    host = host.startsWith("MB-") ? "motorboy-" + host.substring(3) : "motorboy";
-    mdnsUp = MDNS.begin(host.c_str());
-    if (mdnsUp) MDNS.addService("http", "tcp", 80);
-  }
-  if (mdnsUp) MDNS.update();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
     delay(50);
     ESP.restart();
