@@ -36,7 +36,7 @@ class OtgSerialClient(context: Context, device: UsbDevice) : AutoCloseable {
             ?: throw IOException("ไม่พบไดรเวอร์ USB-Serial สำหรับอุปกรณ์นี้ (รองรับ CH340/CP210x/FTDI/PL2303)")
         if (driver.ports.isEmpty()) throw IOException("อุปกรณ์นี้ไม่มีพอร์ต serial")
         port = driver.ports[0]
-        port.open(connection, 0)
+        port.open(connection)
         port.setParameters(BAUD, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
     }
 
