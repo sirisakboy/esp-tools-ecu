@@ -77,5 +77,5 @@ dependencies {
     implementation(libs.coil.compose)
     // USB-OTG provisioning talks to the box over the USB serial port (CH340/CP210x/FTDI/PL2303).
     // v3.8.1: exact JitPack tag (v-prefixed), built with compileSdk 34 (3.12.0 requires 35).
-    implementation(libs.usb.serial.for.android)
+    implementation(libs.usbSerialForAndroid)
 }
