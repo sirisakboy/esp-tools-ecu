@@ -26,7 +26,3 @@ for rel, text in entries:
 out = tpl.replace("#@@FILES@@\n", "".join(body))
 open("build_motorboy_ecu.py", "w", encoding="utf-8").write(out)
 print(len(entries), "files embedded")
-
-# Keep the UI copy used by the website in sync (src/assets is generated, never hand-edited).
-open("src/assets/build_motorboy_ecu.py.txt", "w", encoding="utf-8").write(out)
-print("synced src/assets/build_motorboy_ecu.py.txt")

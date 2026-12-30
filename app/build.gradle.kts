@@ -23,10 +23,16 @@ android {
 
     signingConfigs {
         getByName("debug") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            // Use the shared debug.keystore at the repo root when present (stable signing
+            // across machines); otherwise fall back to the default debug keystore so a
+            // fresh clone / CI can still build without extra setup.
+            val shared = rootProject.file("debug.keystore")
+            if (shared.exists()) {
+                storeFile = shared
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
 
