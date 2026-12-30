@@ -185,13 +185,13 @@ jobs:
         with:
           name: motorboy-compose-debug-apk
           path: apk/compose
-      - name: Publish to the apk-latest release
+      - name: Publish APKs to the apk-latest release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp apk/legacy/*.apk apk/legacy-app-debug.apk
           cp apk/compose/*.apk apk/compose-app-debug.apk
-          gh release view apk-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create apk-latest --repo "$GITHUB_REPOSITORY" --title "Latest debug APKs" \
-              --notes "อัปโหลดอัตโนมัติจาก CI — debug build ติดตั้งได้เลย (compose = แอป Alian ECU ใหม่, legacy = แอปเว็บวิวเดิม)"
-          gh release upload apk-latest apk/legacy-app-debug.apk apk/compose-app-debug.apk --repo "$GITHUB_REPOSITORY" --clobber
+          if ! gh release view apk-latest > /dev/null 2>&1; then
+            gh release create apk-latest --title "Latest debug APKs" --notes "Auto-uploaded by CI (debug builds)."
+          fi
+          gh release upload apk-latest apk/legacy-app-debug.apk apk/compose-app-debug.apk --clobber
