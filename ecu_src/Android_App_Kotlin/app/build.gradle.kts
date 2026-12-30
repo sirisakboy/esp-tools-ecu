@@ -45,5 +45,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     // USB-OTG provisioning: talks to the ESP8266 USB serial port (CP210x / CH340 / FTDI / PL2303)
-    implementation("com.github.mik3y:usb-serial-for-android:3.7.0")
+    implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
 }
