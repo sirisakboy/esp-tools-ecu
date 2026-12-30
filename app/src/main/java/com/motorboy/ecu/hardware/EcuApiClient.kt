@@ -184,14 +184,15 @@ class EcuApiClient(private val context: Context) {
     }
 
     suspend fun uploadBin(fileName: String, bytes: ByteArray): Pair<Long, Int> = withContext(Dispatchers.IO) {
+        val safeName = fileName.replace(Regex("[\"\\r\\n]"), "_").ifBlank { "firmware.bin" }
         val boundary = "----MotorBoyBin" + System.currentTimeMillis()
         val head = (
             "--$boundary\r\n" +
-                "Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"\r\n" +
                 "Content-Type: application/octet-stream\r\n\r\n"
             ).toByteArray(Charsets.UTF_8)
         val tail = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
-        val totalLen = head.size + bytes.size + tail.size
+        val totalLen = head.size.toLong() + bytes.size.toLong() + tail.size.toLong()
         val c = open("/api/upload", connectTimeout = 6000, readTimeout = 45000)
         try {
             c.requestMethod = "POST"

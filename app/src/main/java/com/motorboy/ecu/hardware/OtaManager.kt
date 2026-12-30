@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import androidx.core.content.edit
 import com.motorboy.ecu.model.OtaEvent
 import com.motorboy.ecu.model.OtaInfo
 import kotlinx.coroutines.Dispatchers
@@ -42,17 +43,38 @@ class OtaManager(private val ctx: Context) {
         )
     }
 
-    private fun internetNetwork(): Network? = cm.allNetworks.firstOrNull { net ->
-        val c = cm.getNetworkCapabilities(net)
-        c != null &&
-            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    private fun internetNetwork(): Network? {
+        val tracked = EcuNetwork.internetNetwork
+        if (tracked != null && tracked != EcuNetwork.network) {
+            val c = cm.getNetworkCapabilities(tracked)
+            if (c != null &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                return tracked
+            }
+        }
+        val active = cm.activeNetwork
+        if (active != null && active != EcuNetwork.network) {
+            val c = cm.getNetworkCapabilities(active)
+            if (c != null &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                return active
+            }
+        }
+        return null
     }
 
     suspend fun checkAndDownload(onEvent: (OtaEvent) -> Unit) = withContext(Dispatchers.IO) {
         val manifestUrl = CredentialStore.loadOtaUrl(ctx)
         if (manifestUrl.isBlank()) {
             onEvent(OtaEvent("error", 0, "ยังไม่ได้ตั้งค่า URL อัปเดต (MB_OTA_URL)"))
+            return@withContext
+        }
+        if (!manifestUrl.startsWith("https://", ignoreCase = true)) {
+            onEvent(OtaEvent("error", 0, "URL อัปเดตต้องขึ้นต้นด้วย https:// เท่านั้น"))
             return@withContext
         }
         if (!busy.compareAndSet(false, true)) return@withContext
@@ -73,14 +95,23 @@ class OtaManager(private val ctx: Context) {
                 return@withContext
             }
 
+            // Clear stale staged version/files before downloading a new release so versions never mix
+            prefs.edit { remove("version") }
+            fsFile.delete()
+            fwFile.delete()
+
             jobs.forEachIndexed { i, (name, obj, target) ->
+                val assetUrl = obj!!.getString("url")
+                if (!assetUrl.startsWith("https://", ignoreCase = true)) {
+                    throw IllegalStateException("ไฟล์ $name ต้องใช้ลิงก์ https:// เท่านั้น")
+                }
                 val base = i * 100 / jobs.size
                 val span = 100 / jobs.size
-                download(net, obj!!.getString("url"), obj.optString("sha256", ""), target) { p ->
+                download(net, assetUrl, obj.optString("sha256", ""), target) { p ->
                     onEvent(OtaEvent("download", base + p * span / 100, "ดาวน์โหลด $name $p%"))
                 }
             }
-            prefs.edit().putString("version", version).apply()
+            prefs.edit { putString("version", version) }
             onEvent(OtaEvent("done", 100, "ดาวน์โหลดอัปเดตครบ เวอร์ชัน $version"))
         } catch (e: Exception) {
             onEvent(OtaEvent("error", 0, e.message ?: "ดาวน์โหลดล้มเหลว"))
@@ -168,9 +199,12 @@ class OtaManager(private val ctx: Context) {
                 tmp.delete()
                 throw IllegalStateException("ไฟล์อัปเดตเล็กผิดปกติ")
             }
-            target.delete()
+            if (target.exists() && !target.delete()) {
+                throw IllegalStateException("ลบไฟล์เดิมไม่สำเร็จ")
+            }
             if (!tmp.renameTo(target)) throw IllegalStateException("บันทึกไฟล์ไม่สำเร็จ")
         } finally {
+            tmp.delete()
             c.disconnect()
         }
     }
@@ -183,7 +217,7 @@ class OtaManager(private val ctx: Context) {
                 "Content-Type: application/octet-stream\r\n\r\n"
             ).toByteArray()
         val tail = "\r\n--$boundary--\r\n".toByteArray()
-        val len = (head.size + file.length() + tail.size).toInt()
+        val len = head.size.toLong() + file.length() + tail.size.toLong()
         val url = URL(EcuNetwork.BASE + "/update")
         val c = (EcuNetwork.network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
         try {

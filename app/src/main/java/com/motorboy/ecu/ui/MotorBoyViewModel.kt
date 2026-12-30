@@ -10,16 +10,19 @@ import com.motorboy.ecu.data.EcuBackend
 import com.motorboy.ecu.data.HardwareEcuBackend
 import com.motorboy.ecu.domain.ChecksumEngine
 import com.motorboy.ecu.domain.HealthEvaluator
+import com.motorboy.ecu.hardware.ConnectivityHub
 import com.motorboy.ecu.hardware.CredentialStore
 import com.motorboy.ecu.hardware.EcuApiClient
 import com.motorboy.ecu.hardware.EcuHttpException
 import com.motorboy.ecu.hardware.EcuNetwork
 import com.motorboy.ecu.hardware.HapticEngine
 import com.motorboy.ecu.hardware.OtaManager
+import com.motorboy.ecu.hardware.UsbOtgManager
 import com.motorboy.ecu.hardware.WifiConnector
 import com.motorboy.ecu.model.AppMode
 import com.motorboy.ecu.model.ChecksumAlgo
 import com.motorboy.ecu.model.ChecksumReport
+import com.motorboy.ecu.model.ConnectivitySummary
 import com.motorboy.ecu.model.CueSeverity
 import com.motorboy.ecu.model.CueStripState
 import com.motorboy.ecu.model.DemoConfig
@@ -28,17 +31,20 @@ import com.motorboy.ecu.model.DtcCode
 import com.motorboy.ecu.model.EcuJobInfo
 import com.motorboy.ecu.model.EcuStatus
 import com.motorboy.ecu.model.HealthCheckItem
+import com.motorboy.ecu.model.HotspotStatus
 import com.motorboy.ecu.model.LinkVisualState
 import com.motorboy.ecu.model.LiveMapChannel
 import com.motorboy.ecu.model.LiveTelemetry
 import com.motorboy.ecu.model.OtaInfo
 import com.motorboy.ecu.model.SavedFileKind
+import com.motorboy.ecu.model.TelemetryConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -55,6 +61,7 @@ data class MotorBoyUiState(
     val activeTab: MainTab = MainTab.GARAGE,
     val mode: AppMode = AppMode.DEMO,
     val demoConfig: DemoConfig = DemoConfig(),
+    val telemetryConfig: TelemetryConfig = TelemetryConfig(),
     val hasCredentials: Boolean = false,
     val savedSsid: String = "",
     val wifiState: WifiConnector.State? = null,
@@ -90,13 +97,14 @@ data class MotorBoyUiState(
     val busyDump: Boolean = false,
     val busyChecksum: Boolean = false,
     val busyDtc: Boolean = false,
+    val connectivity: ConnectivitySummary = ConnectivitySummary(),
     val toastMessage: String? = null
 ) {
     val carVoltage: Float?
         get() = if (status.link.ecu && live.ecu && live.ageMs <= 2500L) live.bat else null
 
     val isCarBatteryCritical: Boolean
-        get() = carVoltage != null && carVoltage!! <= 11.5f
+        get() = carVoltage != null && carVoltage!! <= telemetryConfig.batCritV
 
     val isAnyJobRunning: Boolean
         get() = status.job.isRunning || otaRunning
@@ -114,11 +122,13 @@ data class MotorBoyUiState(
 
 class MotorBoyViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val ctx = application.applicationContext
+    private val ctx get() = getApplication<Application>().applicationContext
     private val apiClient = EcuApiClient(ctx)
     private val demoBackend = DemoEcuBackend(apiClient)
     private val hardwareBackend = HardwareEcuBackend(apiClient)
     private val otaManager = OtaManager(ctx)
+    private val connectivityHub = ConnectivityHub(ctx)
+    private val usbOtgManager = UsbOtgManager(ctx)
     val haptics = HapticEngine(ctx)
 
     private var wifiConnector: WifiConnector? = null
@@ -144,9 +154,11 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
     private fun initialState(): MotorBoyUiState {
         val creds = CredentialStore.load(ctx)
         val initialMode = CredentialStore.loadPreferredMode(ctx)
+        val initialTelemetryConfig = CredentialStore.loadTelemetryConfig(ctx)
         if (creds != null) EcuNetwork.token = creds.token
         return MotorBoyUiState(
             mode = initialMode,
+            telemetryConfig = initialTelemetryConfig,
             hasCredentials = creds != null,
             savedSsid = creds?.ssid.orEmpty(),
             otaInfo = otaManager.info()
@@ -154,6 +166,22 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
     }
 
     init {
+        connectivityHub.start()
+        usbOtgManager.start()
+        viewModelScope.launch {
+            combine(connectivityHub.state, usbOtgManager.devices) { hub, usb ->
+                ConnectivitySummary(
+                    hasInternet = hub.hasInternet,
+                    hasCellularInternet = hub.hasCellularInternet,
+                    wifiPermissionGranted = hub.wifiPermissionGranted,
+                    usbHostSupported = usbOtgManager.isHostSupported,
+                    usbDevices = usb,
+                    hotspotStatus = hub.hotspotStatus
+                )
+            }.collect { summary ->
+                _uiState.update { it.copy(connectivity = summary) }
+            }
+        }
         refreshClockCue()
         startPollingLoops()
         if (_uiState.value.mode == AppMode.HARDWARE && _uiState.value.hasCredentials) {
@@ -187,11 +215,13 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun pollStatusOnce() {
         val state = _uiState.value
-        if (state.mode == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
+        val modeAtStart = state.mode
+        if (modeAtStart == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
             return
         }
         try {
             val s = backend().getStatus()
+            if (_uiState.value.mode != modeAtStart) return
             linkFailStreak = 0
             val linkVis = if (s.link.ecu && s.link.ageMs < 2500L) LinkVisualState.OK else LinkVisualState.SEEK
             val prev = prevJob
@@ -207,7 +237,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
             val showCard = job.isRunning || state.otaRunning || nowMs < showJobUntilMs
 
             _uiState.update { cur ->
-                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, cur.live, s.link.ecu, linkVis)
+                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, cur.telemetryConfig, cur.live, s.link.ecu, linkVis)
                 cur.copy(
                     status = s,
                     linkVisual = linkVis,
@@ -216,22 +246,24 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
                 )
             }
         } catch (e: EcuHttpException) {
+            if (_uiState.value.mode != modeAtStart) return
             if (e.statusCode == 403) {
                 _uiState.update {
                     it.copy(
                         linkVisual = LinkVisualState.LOST,
-                        cueState = buildCueState(it.cueState, it.demoConfig, it.live, false, LinkVisualState.LOST)
+                        cueState = buildCueState(it.cueState, it.demoConfig, it.telemetryConfig, it.live, false, LinkVisualState.LOST)
                     )
                 }
                 showToast("Token ไม่ถูกต้อง (403) กรุณาตั้งค่ากล่องใหม่")
             }
         } catch (_: Exception) {
+            if (_uiState.value.mode != modeAtStart) return
             linkFailStreak++
             if (linkFailStreak >= 3) {
                 _uiState.update {
                     it.copy(
                         linkVisual = LinkVisualState.LOST,
-                        cueState = buildCueState(it.cueState, it.demoConfig, it.live, false, LinkVisualState.LOST)
+                        cueState = buildCueState(it.cueState, it.demoConfig, it.telemetryConfig, it.live, false, LinkVisualState.LOST)
                     )
                 }
             }
@@ -240,14 +272,16 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     private suspend fun pollLiveOnce() {
         val state = _uiState.value
-        if (state.mode == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
+        val modeAtStart = state.mode
+        if (modeAtStart == AppMode.HARDWARE && state.wifiState != WifiConnector.State.CONNECTED) {
             return
         }
         try {
             val l = backend().getLive(liveSeq)
+            if (_uiState.value.mode != modeAtStart) return
             liveSeq = l.seq
             _uiState.update { cur ->
-                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, l, cur.status.link.ecu, cur.linkVisual)
+                val updatedCue = buildCueState(cur.cueState, cur.demoConfig, cur.telemetryConfig, l, cur.status.link.ecu, cur.linkVisual)
                 cur.copy(live = l, cueState = updatedCue)
             }
         } catch (_: Exception) {
@@ -292,6 +326,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
     private fun buildCueState(
         base: CueStripState,
         demoCfg: DemoConfig,
+        telemetryCfg: TelemetryConfig,
         live: LiveTelemetry,
         ecuConnected: Boolean,
         linkVis: LinkVisualState
@@ -299,8 +334,8 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
         val carV = if (ecuConnected && live.ecu && live.ageMs <= 2500L) live.bat else null
         val (carSev, carLbl) = when {
             carV == null -> CueSeverity.IDLE to "ยังไม่มีข้อมูลแบตรถ"
-            carV <= 11.5f -> CueSeverity.CRIT to "แบตรถวิกฤต ห้ามแฟลช (${"%.1f".format(carV)} V)"
-            carV > 12.1f -> CueSeverity.OK to "แบตรถพร้อม (${"%.1f".format(carV)} V)"
+            carV <= telemetryCfg.batCritV -> CueSeverity.CRIT to "แบตรถวิกฤต ห้ามแฟลช (${"%.1f".format(carV)} V)"
+            carV > telemetryCfg.batWarnV -> CueSeverity.OK to "แบตรถพร้อม (${"%.1f".format(carV)} V)"
             else -> CueSeverity.WARN to "แบตรถเริ่มต่ำ (${"%.1f".format(carV)} V)"
         }
 
@@ -354,7 +389,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
     private fun refreshClockCue() {
         _uiState.update { cur ->
             cur.copy(
-                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
+                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.telemetryConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
             )
         }
     }
@@ -364,7 +399,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
         realPhoneCharging = charging
         _uiState.update { cur ->
             cur.copy(
-                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
+                cueState = buildCueState(cur.cueState, cur.demoConfig, cur.telemetryConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
             )
         }
     }
@@ -426,9 +461,32 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { cur ->
             cur.copy(
                 demoConfig = next,
-                cueState = buildCueState(cur.cueState, next, cur.live, cur.status.link.ecu, cur.linkVisual)
+                cueState = buildCueState(cur.cueState, next, cur.telemetryConfig, cur.live, cur.status.link.ecu, cur.linkVisual)
             )
         }
+    }
+
+    fun updateTelemetryConfig(config: TelemetryConfig) {
+        val clean = config.normalized()
+        CredentialStore.saveTelemetryConfig(ctx, clean)
+        _uiState.update { cur ->
+            cur.copy(
+                telemetryConfig = clean,
+                cueState = buildCueState(cur.cueState, cur.demoConfig, clean, cur.live, cur.status.link.ecu, cur.linkVisual)
+            )
+        }
+    }
+
+    fun resetTelemetryConfig() {
+        val defaults = TelemetryConfig()
+        CredentialStore.saveTelemetryConfig(ctx, defaults)
+        _uiState.update { cur ->
+            cur.copy(
+                telemetryConfig = defaults,
+                cueState = buildCueState(cur.cueState, cur.demoConfig, defaults, cur.live, cur.status.link.ecu, cur.linkVisual)
+            )
+        }
+        showToast("รีเซ็ตค่าเกจและเกณฑ์เตือนเป็นค่าเริ่มต้นแล้ว")
     }
 
     // ------------------------------------------------------------------ Actions
@@ -438,7 +496,11 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(busyConnect = true, linkVisual = LinkVisualState.SEEK) }
             try {
                 if (_uiState.value.mode == AppMode.HARDWARE && _uiState.value.wifiState != WifiConnector.State.CONNECTED) {
-                    connectHardwareWifi()
+                    if (!_uiState.value.hasCredentials) {
+                        showToast("ยังไม่ได้จับคู่กล่อง กรุณาตั้งค่าในแท็บ กล่อง & OTA")
+                    } else {
+                        connectHardwareWifi()
+                    }
                     return@launch
                 }
                 backend().connectEcu()
@@ -823,9 +885,14 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     // ------------------------------------------------------------------ Dual-OTA
     fun saveOtaManifestUrl(url: String) {
-        CredentialStore.saveOtaUrl(ctx, url)
+        val trimmed = url.trim()
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("https://", ignoreCase = true)) {
+            showToast("URL อัปเดตต้องขึ้นต้นด้วย https:// เท่านั้น")
+            return
+        }
+        CredentialStore.saveOtaUrl(ctx, trimmed)
         _uiState.update { it.copy(otaInfo = otaManager.info()) }
-        showToast("บันทึก URL อัปเดต OTA แล้ว")
+        showToast(if (trimmed.isEmpty()) "ล้าง URL อัปเดตแล้ว" else "บันทึก URL อัปเดต OTA แล้ว")
     }
 
     fun checkOta() {
@@ -909,9 +976,47 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // ------------------------------------------------------------------ Connectivity / OTG / Hotspot
+    fun refreshConnectivityPermissions() {
+        connectivityHub.refreshPermissions()
+        usbOtgManager.refresh()
+    }
+
+    fun toggleHotspot() {
+        when (_uiState.value.connectivity.hotspotStatus) {
+            is HotspotStatus.Active, HotspotStatus.Starting -> {
+                connectivityHub.stopHotspot()
+                showToast("หยุดแชร์ Wi-Fi ชั่วคราวแล้ว")
+            }
+            else -> {
+                connectivityHub.startHotspot()
+            }
+        }
+    }
+
+    fun requestUsbOtgPermission() {
+        usbOtgManager.refresh()
+        val pendingRequested = usbOtgManager.requestPermissionForFirstPending()
+        if (pendingRequested) {
+            showToast("กรุณากดอนุญาตเชื่อมต่ออุปกรณ์ USB OTG")
+        } else if (_uiState.value.connectivity.usbDevices.isEmpty()) {
+            showToast("ยังไม่พบอุปกรณ์ USB OTG เสียบอยู่")
+        } else {
+            showToast("อุปกรณ์ USB OTG ได้รับสิทธิ์ครบแล้ว")
+        }
+    }
+
+    fun refreshUsbOtg() {
+        usbOtgManager.refresh()
+        val count = _uiState.value.connectivity.usbDevices.size
+        showToast(if (count == 0) "ไม่พบอุปกรณ์ USB OTG" else "พบอุปกรณ์ USB OTG $count รายการ")
+    }
+
     override fun onCleared() {
         wifiConnector?.disconnect()
         setupConnector?.disconnect()
+        connectivityHub.release()
+        usbOtgManager.release()
         super.onCleared()
     }
 }

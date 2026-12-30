@@ -30,6 +30,9 @@ object EcuNetwork {
     var network: Network? = null
 
     @Volatile
+    var internetNetwork: Network? = null
+
+    @Volatile
     var token: String = ""
 }
 
@@ -56,6 +59,7 @@ class WifiConnector(
     private val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private var specCallback: ConnectivityManager.NetworkCallback? = null
+    private var cellularKeepAliveCallback: ConnectivityManager.NetworkCallback? = null
     private var receiver: BroadcastReceiver? = null
     private var timeout: Runnable? = null
     private var listener: Listener? = null
@@ -64,6 +68,7 @@ class WifiConnector(
         disconnect()
         listener = l
         post(State.CONNECTING, ssid)
+        keepCellularInternetAlive()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             connectModern()
         } else {
@@ -76,10 +81,28 @@ class WifiConnector(
         timeout = null
         specCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         specCallback = null
+        cellularKeepAliveCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        cellularKeepAliveCallback = null
         receiver?.let { runCatching { ctx.unregisterReceiver(it) } }
         receiver = null
         runCatching { cm.bindProcessToNetwork(null) }
         EcuNetwork.network = null
+    }
+
+    private fun keepCellularInternetAlive() {
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (network != EcuNetwork.network) {
+                    EcuNetwork.internetNetwork = network
+                }
+            }
+        }
+        cellularKeepAliveCallback = cb
+        runCatching { cm.requestNetwork(req, cb) }
     }
 
     private fun post(s: State, d: String) {
@@ -96,7 +119,8 @@ class WifiConnector(
     private fun bound(n: Network) {
         if (EcuNetwork.network == n) return
         timeout?.let { main.removeCallbacks(it) }
-        cm.bindProcessToNetwork(n)
+        // Bind ONLY EcuNetwork.network per-socket via network.openConnection(url) instead of
+        // cm.bindProcessToNetwork(n) so Mobile 4G/5G Internet stays online without collision.
         EcuNetwork.network = n
         post(State.CONNECTED, ssid)
     }
@@ -125,7 +149,6 @@ class WifiConnector(
             override fun onLost(network: Network) {
                 if (EcuNetwork.network == network) {
                     EcuNetwork.network = null
-                    runCatching { cm.bindProcessToNetwork(null) }
                     post(State.LOST, ssid)
                 }
             }
@@ -151,6 +174,15 @@ class WifiConnector(
         receiver = rx
         ContextCompat.registerReceiver(ctx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
+        val hasFineLoc = ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasFineLoc) {
+            post(State.FAILED, "ขาดสิทธิ์ตำแหน่งสำหรับเชื่อม Wi-Fi")
+            return
+        }
+
         val conf = WifiConfiguration().apply {
             SSID = quoted
             hiddenSSID = hidden
@@ -165,16 +197,26 @@ class WifiConnector(
                 allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
             }
         }
-        wifi.configuredNetworks?.filter { it.SSID == quoted }?.forEach { wifi.removeNetwork(it.networkId) }
-        val id = wifi.addNetwork(conf)
+        val id = try {
+            wifi.configuredNetworks?.filter { it.SSID == quoted }?.forEach { wifi.removeNetwork(it.networkId) }
+            wifi.addNetwork(conf)
+        } catch (_: SecurityException) {
+            post(State.FAILED, "ขาดสิทธิ์ Wi-Fi / ตำแหน่ง")
+            return
+        }
         if (id < 0) {
             post(State.FAILED, "addNetwork")
             return
         }
         armTimeout(35_000)
-        wifi.disconnect()
-        wifi.enableNetwork(id, true)
-        wifi.reconnect()
+        try {
+            wifi.disconnect()
+            wifi.enableNetwork(id, true)
+            wifi.reconnect()
+        } catch (_: SecurityException) {
+            post(State.FAILED, "ขาดสิทธิ์ Wi-Fi")
+            return
+        }
         holdLegacyNetwork()
     }
 
@@ -195,7 +237,6 @@ class WifiConnector(
             override fun onLost(network: Network) {
                 if (EcuNetwork.network == network) {
                     EcuNetwork.network = null
-                    runCatching { cm.bindProcessToNetwork(null) }
                     post(State.LOST, ssid)
                 }
             }

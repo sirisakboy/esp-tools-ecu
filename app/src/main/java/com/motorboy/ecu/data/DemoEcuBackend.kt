@@ -32,6 +32,7 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
 
     private data class JobStage(val stage: String, val msg: String, val durationMs: Long)
 
+    private val lock = Any()
     private val t0 = System.currentTimeMillis()
     private var config = DemoConfig()
     private var connected = false
@@ -70,7 +71,7 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
 
     private fun nowRel(): Long = System.currentTimeMillis() - t0
 
-    private fun tickSimulation() {
+    private fun tickSimulation() = synchronized(lock) {
         val now = nowRel()
         // 1. Simulate K-Line heartbeat every ~118ms when connected & not silent
         if (connected && liveOn && config.heartbeatMode != DemoHeartbeatMode.SILENT) {
@@ -134,11 +135,11 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         }
     }
 
-    override fun updateDemoConfig(config: DemoConfig) {
+    override fun updateDemoConfig(config: DemoConfig) = synchronized(lock) {
         this.config = config
     }
 
-    override fun resetDemo() {
+    override fun resetDemo() = synchronized(lock) {
         connected = false
         liveOn = true
         lastBeatAt = 0L
@@ -149,11 +150,11 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         currentJob = EcuJobInfo()
     }
 
-    override suspend fun getStatus(): EcuStatus {
+    override suspend fun getStatus(): EcuStatus = synchronized(lock) {
         tickSimulation()
         val now = nowRel()
         val age = if (lastBeatAt > 0L) now - lastBeatAt else 99_999L
-        return EcuStatus(
+        EcuStatus(
             version = "4.1.0-demo",
             isDemoFirmware = true,
             uptimeSec = now / 1000L,
@@ -178,7 +179,7 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         )
     }
 
-    override suspend fun getLive(sinceSeq: Long): LiveTelemetry {
+    override suspend fun getLive(sinceSeq: Long): LiveTelemetry = synchronized(lock) {
         tickSimulation()
         val now = nowRel()
         val age = if (lastBeatAt > 0L) now - lastBeatAt else 99_999L
@@ -186,7 +187,7 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         val alive = connected && config.heartbeatMode != DemoHeartbeatMode.SILENT
         val newBeats = beats.filter { it.first > sinceSeq }.map { it.second }
 
-        return LiveTelemetry(
+        LiveTelemetry(
             nowMs = now,
             seq = seq,
             rttMs = lastRtt,
@@ -207,25 +208,31 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
 
     override suspend fun connectEcu() {
         delay(550)
-        connected = true
-        liveOn = true
-        lastBeatAt = nowRel()
+        synchronized(lock) {
+            connected = true
+            liveOn = true
+            lastBeatAt = nowRel()
+        }
     }
 
-    override suspend fun setLiveMode(on: Boolean) {
+    override suspend fun setLiveMode(on: Boolean) = synchronized(lock) {
         liveOn = on && connected
     }
 
     override suspend fun readDtc(): List<DtcCode> {
         delay(320)
-        if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
-        return dtcCodes.toList()
+        return synchronized(lock) {
+            if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
+            dtcCodes.toList()
+        }
     }
 
     override suspend fun clearDtc() {
         delay(300)
-        if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
-        dtcCodes.clear()
+        synchronized(lock) {
+            if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
+            dtcCodes.clear()
+        }
     }
 
     override suspend fun uploadBin(fileName: String, bytes: ByteArray): Pair<Long, Int> {
@@ -233,26 +240,31 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         if (!ChecksumEngine.isSizeSupported(bytes.size)) {
             throw IllegalArgumentException("ขนาด ${bytes.size / 1024} KB ไม่รองรับ (รองรับ 32–384 KB)")
         }
-        uploadBytes = bytes
-        lastChecksumReport = null
+        synchronized(lock) {
+            uploadBytes = bytes
+            lastChecksumReport = null
+        }
         return bytes.size.toLong() to (bytes.size / 1024)
     }
 
     override suspend fun checksum(fix: Boolean, algo: ChecksumAlgo): ChecksumReport {
         delay(380)
-        val data = uploadBytes ?: throw IllegalStateException("ยังไม่ได้เลือกไฟล์")
+        val (data, backup) = synchronized(lock) {
+            val d = uploadBytes ?: throw IllegalStateException("ยังไม่ได้เลือกไฟล์")
+            d to backupBytes
+        }
         val report = if (fix) {
-            val (fixedData, rep) = ChecksumEngine.fix(data, algo, backupBytes)
-            uploadBytes = fixedData
+            val (fixedData, rep) = ChecksumEngine.fix(data, algo, backup)
+            synchronized(lock) { uploadBytes = fixedData }
             rep
         } else {
             ChecksumEngine.analyze(data)
         }
-        lastChecksumReport = report
+        synchronized(lock) { lastChecksumReport = report }
         return report
     }
 
-    override suspend fun startDump() {
+    override suspend fun startDump() = synchronized(lock) {
         if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
         if (currentJob.isRunning) throw IllegalStateException("กำลังทำงานอยู่")
         jobPlan = listOf(JobStage("dump", "กำลังดูดไฟล์ Flash", 6500L))
@@ -261,7 +273,7 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         currentJob = EcuJobInfo(kind = "dump", state = "running", stage = "dump", pct = 0, msg = "กำลังดูดไฟล์ Flash")
     }
 
-    override suspend fun startFlash(recovery: Boolean) {
+    override suspend fun startFlash(recovery: Boolean) = synchronized(lock) {
         if (config.carVoltage <= 11.5f) throw IllegalStateException("แบตเตอรี่วิกฤต ห้ามแฟลช")
         if (!connected) throw IllegalStateException("ยังไม่ได้เชื่อมต่อ ECU")
         if (currentJob.isRunning) throw IllegalStateException("กำลังทำงานอยู่")
@@ -282,17 +294,19 @@ class DemoEcuBackend(private val apiClient: EcuApiClient) : EcuBackend {
         currentJob = EcuJobInfo(kind = kind, state = "running", stage = plan.first().stage, pct = 0, msg = plan.first().msg)
     }
 
-    override suspend fun abortJob() {
+    override suspend fun abortJob() = synchronized(lock) {
         if (currentJob.isRunning) {
             currentJob = currentJob.copy(state = "aborted", msg = "ยกเลิกแล้ว")
         }
     }
 
     override suspend fun saveFileToDownloads(kind: SavedFileKind): String {
-        val data = when (kind) {
-            SavedFileKind.DUMP -> dumpBytes
-            SavedFileKind.BACKUP -> backupBytes
-            SavedFileKind.UPLOAD -> uploadBytes
+        val data = synchronized(lock) {
+            when (kind) {
+                SavedFileKind.DUMP -> dumpBytes
+                SavedFileKind.BACKUP -> backupBytes
+                SavedFileKind.UPLOAD -> uploadBytes
+            }
         } ?: throw IllegalStateException("ไม่พบไฟล์ ${kind.baseName}")
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val name = kind.baseName.removeSuffix(".bin") + "_$stamp.bin"

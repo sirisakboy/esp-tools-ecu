@@ -160,3 +160,93 @@ data class Credentials(
     val pass: String,
     val token: String
 )
+
+enum class TelemetrySensor(
+    val key: String,
+    val label: String,
+    val fullName: String,
+    val unit: String
+) {
+    TPS("tps", "TPS", "คันเร่ง (Throttle)", "%"),
+    BAT("bat", "BAT", "แรงดันแบตเตอรี่", "V"),
+    ECT("ect", "ECT", "อุณหภูมิหม้อน้ำ", "°C"),
+    O2("o2", "O2", "เซ็นเซอร์ออกซิเจน", "V"),
+    IGN("ign", "IGN", "องศาจุดระเบิด", "°"),
+    INJ("inj", "INJ", "เวลาเปิดหัวฉีด", "ms"),
+    RTT("rtt", "RTT", "ความหน่วง K-Line", "ms");
+
+    companion object {
+        val defaultVisible: List<TelemetrySensor> = listOf(TPS, BAT, ECT, O2, IGN, INJ)
+        fun fromKey(key: String): TelemetrySensor? = entries.firstOrNull { it.key == key }
+    }
+}
+
+data class TelemetryConfig(
+    val rpmMax: Int = 12000,
+    val rpmWarn: Int = 10000,
+    val tpsMax: Int = 100,
+    val ectMax: Int = 120,
+    val ectWarnC: Float = 102f,
+    val batMinV: Float = 10.0f,
+    val batMaxV: Float = 16.0f,
+    val batWarnV: Float = 12.1f,
+    val batCritV: Float = 11.5f,
+    val o2MaxV: Float = 1.2f,
+    val injMaxMs: Float = 20.0f,
+    val visibleSensors: List<TelemetrySensor> = TelemetrySensor.defaultVisible
+) {
+    fun normalized(): TelemetryConfig {
+        val cleanRpmMax = rpmMax.coerceIn(6000, 18000)
+        val cleanRpmWarn = rpmWarn.coerceIn(3000, cleanRpmMax)
+        val cleanTpsMax = tpsMax.coerceIn(50, 100)
+        val cleanEctMax = ectMax.coerceIn(100, 150)
+        val cleanEctWarn = ectWarnC.coerceIn(75f, cleanEctMax.toFloat())
+        val cleanBatMin = batMinV.coerceIn(8.0f, 11.5f)
+        val cleanBatMax = batMaxV.coerceIn(14.0f, 18.0f)
+        val cleanBatCrit = batCritV.coerceIn(11.5f, 12.8f)
+        val cleanBatWarn = batWarnV.coerceIn((cleanBatCrit + 0.1f).coerceAtMost(13.5f), 13.5f)
+        val cleanO2Max = o2MaxV.coerceIn(1.0f, 5.0f)
+        val cleanInjMax = injMaxMs.coerceIn(10.0f, 30.0f)
+        val cleanSensors = visibleSensors.distinct().ifEmpty { TelemetrySensor.defaultVisible }
+        return copy(
+            rpmMax = cleanRpmMax,
+            rpmWarn = cleanRpmWarn,
+            tpsMax = cleanTpsMax,
+            ectMax = cleanEctMax,
+            ectWarnC = cleanEctWarn,
+            batMinV = cleanBatMin,
+            batMaxV = cleanBatMax,
+            batWarnV = cleanBatWarn,
+            batCritV = cleanBatCrit,
+            o2MaxV = cleanO2Max,
+            injMaxMs = cleanInjMax,
+            visibleSensors = cleanSensors
+        )
+    }
+}
+
+data class UsbOtgDeviceInfo(
+    val deviceName: String,
+    val vendorId: Int,
+    val productId: Int,
+    val label: String,
+    val hasPermission: Boolean
+)
+
+sealed class HotspotStatus {
+    data object Off : HotspotStatus()
+    data object Starting : HotspotStatus()
+    data class Active(val ssid: String, val passphrase: String) : HotspotStatus()
+    data class Error(val message: String) : HotspotStatus()
+}
+
+data class ConnectivitySummary(
+    val hasInternet: Boolean = false,
+    val hasCellularInternet: Boolean = false,
+    val wifiPermissionGranted: Boolean = false,
+    val usbHostSupported: Boolean = true,
+    val usbDevices: List<UsbOtgDeviceInfo> = emptyList(),
+    val hotspotStatus: HotspotStatus = HotspotStatus.Off
+)
+
+

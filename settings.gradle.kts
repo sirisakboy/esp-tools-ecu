@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MotorBoy ECU"
+rootProject.name = "Alian ECU"
 include(":app")

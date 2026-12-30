@@ -1,14 +1,12 @@
 package com.motorboy.ecu.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -16,15 +14,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
@@ -34,7 +38,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.motorboy.ecu.ui.theme.MbColors
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -49,16 +52,37 @@ fun HoldConfirmButton(
     enabled: Boolean,
     holdDurationMs: Long,
     containerColor: Color,
-    borderColor: Color = Color.Transparent,
-    contentColor: Color = Color.White,
     testTag: String,
     onHoldStart: () -> Unit,
     onConfirmed: () -> Unit,
     onReleasedEarly: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    borderColor: Color = Color.Transparent,
+    contentColor: Color = Color.White
 ) {
     var progress by remember { mutableFloatStateOf(0f) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
+
+    val currentEnabled by rememberUpdatedState(enabled)
+    val currentOnHoldStart by rememberUpdatedState(onHoldStart)
+    val currentOnConfirmed by rememberUpdatedState(onConfirmed)
+    val currentOnReleasedEarly by rememberUpdatedState(onReleasedEarly)
+
+    LaunchedEffect(enabled) {
+        if (!enabled) {
+            activeJob?.cancel()
+            activeJob = null
+            progress = 0f
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeJob?.cancel()
+            activeJob = null
+        }
+    }
 
     Surface(
         color = containerColor,
@@ -75,17 +99,20 @@ fun HoldConfirmButton(
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    onHoldStart()
+                    currentOnHoldStart()
                     val t0 = System.currentTimeMillis()
                     var completed = false
+                    activeJob?.cancel()
                     val job: Job = scope.launch {
-                        while (isActive) {
+                        while (isActive && currentEnabled) {
                             val elapsed = System.currentTimeMillis() - t0
                             val p = (elapsed.toFloat() / holdDurationMs.toFloat()).coerceIn(0f, 1f)
                             progress = p
                             if (p >= 1f) {
                                 completed = true
-                                onConfirmed()
+                                if (currentEnabled) {
+                                    currentOnConfirmed()
+                                }
                                 delay(220)
                                 progress = 0f
                                 break
@@ -93,24 +120,41 @@ fun HoldConfirmButton(
                             delay(16)
                         }
                     }
-                    waitForUpOrCancellation()
-                    if (!completed) {
-                        job.cancel()
-                        progress = 0f
-                        onReleasedEarly()
+                    activeJob = job
+                    try {
+                        waitForUpOrCancellation()
+                        if (!completed) {
+                            job.cancel()
+                            progress = 0f
+                            if (currentEnabled) {
+                                currentOnReleasedEarly()
+                            }
+                        }
+                    } finally {
+                        if (!completed) {
+                            job.cancel()
+                            progress = 0f
+                        }
+                        if (activeJob === job) {
+                            activeJob = null
+                        }
                     }
                 }
             }
     ) {
-        Box(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-            if (progress > 0f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(progress)
-                        .matchParentSize()
-                        .background(Color.White.copy(alpha = 0.24f))
-                )
-            }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .drawBehind {
+                    if (progress > 0f) {
+                        drawRect(
+                            color = Color.White.copy(alpha = 0.24f),
+                            size = Size(size.width * progress.coerceIn(0f, 1f), size.height)
+                        )
+                    }
+                }
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

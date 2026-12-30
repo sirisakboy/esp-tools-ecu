@@ -11,6 +11,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,24 +57,35 @@ fun KLineHeartbeatCanvas(
     modifier: Modifier = Modifier
 ) {
     val shapes = remember { mutableStateListOf<PulseShape>() }
+    val path = remember { Path() }
     var timeOffsetMs by remember { mutableStateOf<Double?>(null) }
-    var lastBeatLocalMs by remember { mutableStateOf(0.0) }
-    var lastShapeLocalMs by remember { mutableStateOf(-1e9) }
-    var rttAvg by remember { mutableStateOf(0.0) }
+    var lastBeatLocalMs by remember { mutableDoubleStateOf(0.0) }
+    var lastShapeLocalMs by remember { mutableDoubleStateOf(-1e9) }
+    var rttAvg by remember { mutableDoubleStateOf(0.0) }
     var frameMs by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(connected) {
-        if (!connected) {
+    val windowMs = 3200.0
+    val silentMs = 1500.0
+    val nowLocal = System.nanoTime() / 1_000_000.0
+    val isSilent = !connected || lastBeatLocalMs == 0.0 || (nowLocal - lastBeatLocalMs) > silentMs || ageMs > 2500L
+
+    LaunchedEffect(connected, isSilent) {
+        if (!connected || isSilent) {
             shapes.clear()
-            lastBeatLocalMs = 0.0
-            lastShapeLocalMs = -1e9
-            timeOffsetMs = null
+            if (!connected) {
+                lastBeatLocalMs = 0.0
+                lastShapeLocalMs = -1e9
+                timeOffsetMs = null
+            }
         }
     }
 
     LaunchedEffect(latestBeats, ecuNowMs) {
-        if (latestBeats.isEmpty()) return@LaunchedEffect
         val recv = System.nanoTime() / 1_000_000.0
+        while (shapes.isNotEmpty() && (recv - shapes.first().tLocalMs) > windowMs + 400.0) {
+            shapes.removeAt(0)
+        }
+        if (latestBeats.isEmpty()) return@LaunchedEffect
         val o = recv - ecuNowMs.toDouble()
         val curOffset = timeOffsetMs
         timeOffsetMs = when {
@@ -99,19 +111,6 @@ fun KLineHeartbeatCanvas(
                 frameMs = ms
             }
         }
-    }
-
-    val nowLocal = System.nanoTime() / 1_000_000.0
-    val windowMs = 3200.0
-    val silentMs = 1500.0
-    val isSilent = !connected || lastBeatLocalMs == 0.0 || (nowLocal - lastBeatLocalMs) > silentMs || ageMs > 2500L
-
-    // Prune expired spikes
-    while (shapes.isNotEmpty() && (nowLocal - shapes.first().tLocalMs) > windowMs + 400.0) {
-        shapes.removeAt(0)
-    }
-    if (isSilent && shapes.isNotEmpty()) {
-        shapes.clear()
     }
 
     val isSlow = !isSilent && (rttAvg > 150.0 || rttMs > 150)
@@ -140,7 +139,7 @@ fun KLineHeartbeatCanvas(
             val h = size.height
             val mid = h * 0.62f
 
-            val path = Path()
+            path.reset()
             val stepPx = 3f
             var x = 0f
             while (x <= w) {

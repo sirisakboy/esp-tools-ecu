@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MotorBoy ECU</string>
-    <string name="brand_tag">MOTORBOY</string>
-    <string name="garage_subtitle">ECU Garage · V4.1</string>
+    <string name="app_name">Alian ECU</string>
+    <string name="brand_tag">Alian ECU</string>
+    <string name="brand_studio">MotorBoy-Studio-Tech</string>
+    <string name="garage_subtitle">V4.1</string>
     <string name="nav_garage">โรงรถ</string>
     <string name="nav_diag">วินิจฉัย</string>
     <string name="nav_device">กล่อง &amp; OTA</string>
     <string name="cd_assistant">เปิดคำแนะนำขั้นตอนถัดไป</string>
     <string name="cd_hero_banner">ภาพประกอบกล่องวินิจฉัย ECU</string>
+    <string name="cd_customize_telemetry">ปรับแต่งเกจและพารามิเตอร์เซ็นเซอร์</string>
 </resources>

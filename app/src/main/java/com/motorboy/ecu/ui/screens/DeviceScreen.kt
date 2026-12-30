@@ -46,6 +46,7 @@ import com.motorboy.ecu.model.AppMode
 import com.motorboy.ecu.model.DemoConfig
 import com.motorboy.ecu.model.DemoHeartbeatMode
 import com.motorboy.ecu.ui.MotorBoyUiState
+import com.motorboy.ecu.ui.components.ConnectivityStatusCard
 import com.motorboy.ecu.ui.theme.JetBrainsMonoFamily
 import com.motorboy.ecu.ui.theme.MbColors
 
@@ -60,6 +61,11 @@ fun DeviceScreen(
     onSaveOtaUrl: (String) -> Unit,
     onCheckOta: () -> Unit,
     onPushOta: () -> Unit,
+    onRequestWifiPermission: () -> Unit,
+    onToggleHotspot: () -> Unit,
+    onOpenSystemHotspotSettings: () -> Unit,
+    onRequestUsbOtgPermission: () -> Unit,
+    onRefreshUsbOtg: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scroll = rememberScrollState()
@@ -288,6 +294,17 @@ fun DeviceScreen(
                 }
             }
         }
+
+        // 2C. OTG, Wi-Fi Receive & Share + Cellular Coexistence Card
+        ConnectivityStatusCard(
+            summary = state.connectivity,
+            wifiState = state.wifiState,
+            onRequestWifiPermission = onRequestWifiPermission,
+            onToggleHotspot = onToggleHotspot,
+            onOpenSystemHotspotSettings = onOpenSystemHotspotSettings,
+            onRequestUsbOtgPermission = onRequestUsbOtgPermission,
+            onRefreshUsbOtg = onRefreshUsbOtg
+        )
 
         // 3. Dual-OTA Updater Card
         MbCard {

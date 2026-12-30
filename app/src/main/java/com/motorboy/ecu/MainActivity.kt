@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.FlashOn
@@ -71,10 +71,11 @@ class MainActivity : ComponentActivity() {
     private val wifiPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
+        viewModel.refreshConnectivityPermissions()
         if (grants.values.all { it }) {
             pendingWifiAction?.invoke()
         } else {
-            viewModel.showToast("ต้องอนุญาตสิทธิ์ Wi-Fi / ตำแหน่ง เพื่อเชื่อมกล่อง ESP8266")
+            viewModel.showToast("ต้องอนุญาตสิทธิ์ Wi-Fi / ตำแหน่ง เพื่อใช้งานระบบ Wi-Fi กล่องและแชร์")
         }
         pendingWifiAction = null
     }
@@ -189,7 +190,9 @@ class MainActivity : ComponentActivity() {
                                     onStartFlash = { rec -> viewModel.startFlash(rec) },
                                     onHoldEarlyRelease = { viewModel.showToast("กดค้างต่อเนื่องเพื่อยืนยัน") },
                                     onAbortJob = { viewModel.abortJob() },
-                                    onSaveFile = { kind -> viewModel.saveFile(kind) }
+                                    onSaveFile = { kind -> viewModel.saveFile(kind) },
+                                    onUpdateTelemetryConfig = { cfg -> viewModel.updateTelemetryConfig(cfg) },
+                                    onResetTelemetryConfig = { viewModel.resetTelemetryConfig() }
                                 )
 
                                 MainTab.DIAGNOSTICS -> DiagnosticsScreen(
@@ -215,7 +218,19 @@ class MainActivity : ComponentActivity() {
                                     onClearCredentials = { viewModel.clearCredentials() },
                                     onSaveOtaUrl = { url -> viewModel.saveOtaManifestUrl(url) },
                                     onCheckOta = { viewModel.checkOta() },
-                                    onPushOta = { viewModel.pushOta() }
+                                    onPushOta = { viewModel.pushOta() },
+                                    onRequestWifiPermission = {
+                                        withWifiPermission {
+                                            viewModel.refreshConnectivityPermissions()
+                                            viewModel.showToast("สิทธิ์ Wi-Fi และอุปกรณ์ใกล้เคียงพร้อมใช้งานแล้ว")
+                                        }
+                                    },
+                                    onToggleHotspot = {
+                                        withWifiPermission { viewModel.toggleHotspot() }
+                                    },
+                                    onOpenSystemHotspotSettings = { openSystemHotspotSettings() },
+                                    onRequestUsbOtgPermission = { viewModel.requestUsbOtgPermission() },
+                                    onRefreshUsbOtg = { viewModel.refreshUsbOtg() }
                                 )
                             }
                         }
@@ -253,15 +268,21 @@ class MainActivity : ComponentActivity() {
 
     private fun withWifiPermission(action: () -> Unit) {
         val needed = if (Build.VERSION.SDK_INT >= 33) {
-            Manifest.permission.NEARBY_WIFI_DEVICES
+            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
-            Manifest.permission.ACCESS_FINE_LOCATION
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
         }
-        if (ContextCompat.checkSelfPermission(this, needed) == PackageManager.PERMISSION_GRANTED) {
+        val granted = needed.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (granted) {
             action()
         } else {
             pendingWifiAction = action
-            wifiPermissionLauncher.launch(arrayOf(needed))
+            wifiPermissionLauncher.launch(needed)
         }
     }
 
@@ -275,6 +296,23 @@ class MainActivity : ComponentActivity() {
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
         viewModel.updatePhoneBattery(pct, charging)
+    }
+
+    private fun openSystemHotspotSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+        }.onFailure {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            }.onFailure {
+                viewModel.showToast("ไม่สามารถเปิดหน้าตั้งค่า Wi-Fi / Hotspot ของระบบได้")
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshConnectivityPermissions()
     }
 
     override fun onDestroy() {

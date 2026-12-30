@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,12 +21,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,11 +42,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.motorboy.ecu.R
 import com.motorboy.ecu.model.AppMode
 import com.motorboy.ecu.model.CueSeverity
 import com.motorboy.ecu.model.CueStripState
@@ -71,18 +77,38 @@ fun MotorBoyHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(MbColors.BrandRed)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
+                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
                     Text(
-                        text = "MOTORBOY",
+                        text = stringResource(R.string.brand_tag),
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.6.sp
+                        letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.5.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(MbColors.BrandRed, MbColors.Cyan)
+                                )
+                            )
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = stringResource(R.string.brand_studio),
+                        color = MbColors.Text,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.25.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Surface(
@@ -94,6 +120,7 @@ fun MotorBoyHeader(
                         else MbColors.Violet.copy(alpha = 0.55f)
                     ),
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .testTag("mode_pill_button")
                         .clickable(onClick = onModePillClick)
                 ) {
@@ -103,29 +130,30 @@ fun MotorBoyHeader(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            if (ecuId.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "ECU Garage · V4.1",
-                    color = MbColors.Steel,
-                    fontSize = 12.sp,
-                    letterSpacing = 0.6.sp
+                    text = "${stringResource(R.string.garage_subtitle)} · ECU $ecuId",
+                    color = MbColors.Dim,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                if (ecuId.isNotBlank()) {
-                    Text(
-                        text = "ECU $ecuId",
-                        color = MbColors.Dim,
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp
-                    )
-                }
+            } else {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = stringResource(R.string.garage_subtitle),
+                    color = MbColors.Steel,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1
+                )
             }
         }
 
@@ -135,6 +163,7 @@ fun MotorBoyHeader(
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(1.dp, MbColors.Line),
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .testTag("cue_strip_button")
                 .clickable { showCueDialog = true }
                 .semantics {

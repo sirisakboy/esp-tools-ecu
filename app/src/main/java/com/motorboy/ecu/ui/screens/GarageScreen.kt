@@ -43,18 +43,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.motorboy.ecu.hardware.HapticEngine
 import com.motorboy.ecu.model.AppMode
 import com.motorboy.ecu.model.ChecksumAlgo
 import com.motorboy.ecu.model.SavedFileKind
+import com.motorboy.ecu.model.TelemetryConfig
 import com.motorboy.ecu.ui.MotorBoyUiState
 import com.motorboy.ecu.ui.components.ActionBeaconBox
 import com.motorboy.ecu.ui.components.HoldConfirmButton
-import com.motorboy.ecu.ui.components.KLineHeartbeatCanvas
+import com.motorboy.ecu.ui.components.RpmTelemetryCard
 import com.motorboy.ecu.ui.components.TactileProgressCard
+import com.motorboy.ecu.ui.components.TelemetryCustomizeSheet
+import com.motorboy.ecu.ui.components.TelemetrySensorsCard
 import com.motorboy.ecu.ui.theme.JetBrainsMonoFamily
 import com.motorboy.ecu.ui.theme.MbColors
-import kotlin.math.roundToInt
 
 @Composable
 fun GarageScreen(
@@ -70,12 +71,15 @@ fun GarageScreen(
     onHoldEarlyRelease: () -> Unit,
     onAbortJob: () -> Unit,
     onSaveFile: (SavedFileKind) -> Unit,
+    onUpdateTelemetryConfig: (TelemetryConfig) -> Unit,
+    onResetTelemetryConfig: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scroll = rememberScrollState()
     val live = state.live
     val stale = !state.status.link.ecu || !live.ecu || live.ageMs > 2500L
     var recoveryExpanded by remember { mutableStateOf(false) }
+    var showCustomizeSheet by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -85,61 +89,22 @@ fun GarageScreen(
             .padding(bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Hero RPM + K-Line Heartbeat Card
-        MbCard {
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = if (!stale && live.rpm != null) live.rpm.roundToInt().toString() else "—",
-                    color = MbColors.Text,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 40.sp,
-                    lineHeight = 44.sp
-                )
-                Text(
-                    text = "rpm",
-                    color = MbColors.Steel,
-                    fontSize = 16.sp,
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            KLineHeartbeatCanvas(
-                ecuNowMs = live.nowMs,
-                latestBeats = live.beats,
-                connected = state.status.link.ecu && !stale,
-                rttMs = live.rttMs,
-                ageMs = live.ageMs
-            )
-        }
+        // 1. Hero RPM + Configurable Gauge Bar + K-Line Heartbeat Card
+        RpmTelemetryCard(
+            live = live,
+            ecuConnected = state.status.link.ecu,
+            stale = stale,
+            config = state.telemetryConfig,
+            onOpenCustomize = { showCustomizeSheet = true }
+        )
 
-        // 2. Live 2x3 Sensor Grid
-        MbCard {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SensorTile("TPS", live.tps?.let { "%.1f".format(it) }, "%", stale, Modifier.weight(1f))
-                    SensorTile(
-                        label = "BAT",
-                        value = live.bat?.let { "%.1f".format(it) },
-                        unit = "V",
-                        stale = stale,
-                        modifier = Modifier.weight(1f),
-                        accentDanger = state.isCarBatteryCritical
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SensorTile("ECT", live.ect?.let { it.roundToInt().toString() }, "°C", stale, Modifier.weight(1f))
-                    SensorTile("O2", live.o2?.let { "%.2f".format(it) }, "V", stale, Modifier.weight(1f))
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SensorTile("IGN", live.ign?.let { "%.1f".format(it) }, "°", stale, Modifier.weight(1f))
-                    SensorTile("INJ", live.inj?.let { "%.2f".format(it) }, "ms", stale, Modifier.weight(1f))
-                }
-            }
-        }
+        // 2. Customizable Live Sensor Grid
+        TelemetrySensorsCard(
+            live = live,
+            stale = stale,
+            config = state.telemetryConfig,
+            onOpenCustomize = { showCustomizeSheet = true }
+        )
 
         // 3. 5-Step Flash Workflow Card
         MbCard {
@@ -481,6 +446,15 @@ fun GarageScreen(
             }
         }
     }
+
+    if (showCustomizeSheet) {
+        TelemetryCustomizeSheet(
+            config = state.telemetryConfig,
+            onUpdateConfig = onUpdateTelemetryConfig,
+            onResetDefaults = onResetTelemetryConfig,
+            onDismiss = { showCustomizeSheet = false }
+        )
+    }
 }
 
 @Composable
@@ -496,50 +470,6 @@ fun MbCard(
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp)) {
             content()
-        }
-    }
-}
-
-@Composable
-private fun SensorTile(
-    label: String,
-    value: String?,
-    unit: String,
-    stale: Boolean,
-    modifier: Modifier = Modifier,
-    accentDanger: Boolean = false
-) {
-    Surface(
-        color = MbColors.Surface2,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, if (accentDanger && !stale) MbColors.Danger.copy(alpha = 0.6f) else Color.Transparent),
-        modifier = modifier
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(
-                text = label,
-                color = MbColors.Steel,
-                fontSize = 12.sp,
-                letterSpacing = 0.8.sp
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text(
-                    text = if (stale || value == null) "—" else value,
-                    color = if (accentDanger && !stale) MbColors.Danger else MbColors.Text,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 24.sp,
-                    modifier = Modifier.alpha(if (stale || value == null) 0.35f else 1f)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = unit,
-                    color = MbColors.Dim,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(bottom = 3.dp)
-                )
-            }
         }
     }
 }
