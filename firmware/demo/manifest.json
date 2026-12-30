@@ -1,11 +1,11 @@
 {
   "version": "demo-0.2.0",
   "firmware": {
-    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b254ce58-esp-tools-ecu/firmware/demo/firmware.bin",
+    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/main/firmware/demo/firmware.bin",
     "sha256": "4d530a20d21a8482d0cf531402880b5a82330aea422ab3cfaad4fd93138db25b"
   },
   "filesystem": {
-    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/arena/b254ce58-esp-tools-ecu/firmware/demo/littlefs.bin",
-    "sha256": "64a731186ddd9d8a67944c1c842b6e9ee016bdfdd20f8a451b24cfc58dffc39e"
+    "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/main/firmware/demo/littlefs.bin",
+    "sha256": "ae54855acafaf500c5fd5281113b0530c74647ddb16aa88000773dfb269ad1b4"
   }
 }
