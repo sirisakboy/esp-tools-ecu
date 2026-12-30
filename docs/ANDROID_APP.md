@@ -44,7 +44,7 @@
 
 ### 2.3 แท็บกล่อง & OTA (`DEVICE`) — `DeviceScreen.kt` + `ConnectivityCard.kt`
 - **สลับโหมด (`DEMO SIMULATOR` / `ESP8266 HARDWARE`)**: ทดสอบครบทุกฟังก์ชันได้โดยไม่ต้องต่อรถจริง พร้อมตัวปรับจำลอง `Heartbeat`, แบตรถ, แบตมือถือ และโหมดกลางคืน
-- **ตั้งค่ากล่องครั้งแรก (`MB-SETUP`) & จับคู่ Wi-Fi**: กรอกรหัสตั้งค่า 1 ครั้ง เพื่อรับ SSID, รหัสผ่าน Wi-Fi และ `X-MotorBoy-App` token มาเก็บเฉพาะในเครื่อง
+- **ตั้งค่ากล่องครั้งแรกผ่าน USB OTG (`OtgSerialClient.kt`)**: เปิดพอร์ต serial (CH340/CP210x/FTDI/PL2303, 115200 8N1) คุยโปรโตคอล JSON หนึ่งบรรทัดต่อคำสั่ง (`otg`/`status`/`scan`/`provision`/`factory_reset`/`exit` — สเปก `PROVISIONING_OTG.md`) เพื่อรับ SSID, รหัสผ่าน Wi-Fi และ `X-MotorBoy-App` token มาเก็บเฉพาะในเครื่อง; แก้ค่า/รีเซ็ตกล่องที่ตั้งค่าแล้วต้องใช้ token ปัจจุบัน
 - **ศูนย์เชื่อมต่อ (`ConnectivityStatusCard`)**: แสดงสถานะและควบคุม
   - **อินเทอร์เน็ตมือถือ (4G/5G)**: แสดงสถานะ Keep-Alive คู่กับ Wi-Fi กล่อง
   - **สิทธิ์รับ Wi-Fi กล่อง (`192.168.4.1`)**: ตรวจสิทธิ์ `NEARBY_WIFI_DEVICES` / `ACCESS_FINE_LOCATION` และปุ่มขอสิทธิ์ทันที

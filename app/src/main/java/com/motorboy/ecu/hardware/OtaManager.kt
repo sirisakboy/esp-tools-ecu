@@ -164,6 +164,10 @@ class OtaManager(private val ctx: Context) {
 
     private fun download(net: Network, url: String, sha: String, target: File, progress: (Int) -> Unit) {
         val tmp = File(dir, target.name + ".part")
+        if (sha.isBlank()) {
+            // a manifest without sha256 is rejected - never install an unverified binary
+            throw IllegalStateException("Manifest ไม่ระบุ sha256 ปฏิเสธการอัปเดต")
+        }
         val c = openInternet(net, url)
         try {
             if (c.responseCode != 200) throw IllegalStateException("ดาวน์โหลดล้มเหลว HTTP ${c.responseCode}")

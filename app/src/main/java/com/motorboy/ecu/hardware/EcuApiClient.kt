@@ -79,16 +79,6 @@ class EcuApiClient(private val context: Context) {
         }
     }
 
-    suspend fun provisionSetup(code: String): Credentials {
-        val payload = JSONObject().put("code", code)
-        val j = requestJson("POST", "/api/setup", payload, connectTimeout = 6000, readTimeout = 15000)
-        return Credentials(
-            ssid = j.getString("ssid"),
-            pass = j.getString("pass"),
-            token = j.getString("token")
-        )
-    }
-
     suspend fun getStatus(): EcuStatus {
         val j = requestJson("GET", "/api/status", connectTimeout = 3000, readTimeout = 5000)
         val l = j.optJSONObject("link") ?: JSONObject()

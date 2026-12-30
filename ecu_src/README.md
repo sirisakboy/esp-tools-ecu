@@ -9,9 +9,10 @@
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
 **ไม่มีค่าลับใน firmware หรือ APK**
-* `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
-* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
-* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
+* การตั้งค่าครั้งแรกและการรีเซ็ต ทำผ่าน **USB (OTG) จากแอปเท่านั้น** — โปรโตคอลอยู่ที่ `PROVISIONING_OTG.md` (root ของ repo)
+* ตอนตั้งค่า แอปเลือกบทบาท Wi-Fi ให้กล่อง: `auto` = ปล่อย Wi-Fi ตัวเอง (ตัวส่ง) **+** เข้า Wi-Fi ของผู้ใช้ (ตัวรับ, สั่ง `scan` ให้กล่องค้นหาเครือข่ายได้), `ap` = ปล่อย AP อย่างเดียว, `sta` = เข้า Wi-Fi เดิมอย่างเดียว
+* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ท
+* แก้ค่า Wi-Fi ทีหลังหรือรีเซ็ตกล่องที่ตั้งค่าแล้ว ต้องส่ง **token ปัจจุบัน** ผ่าน OTG (กล่องที่ถูกขโมยไปรีเซ็ตด้วยเครื่องอื่นไม่ได้)
 * แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
 
 ## 1) ฮาร์ดแวร์
@@ -38,10 +39,11 @@ pio run -t upload          # เฟิร์มแวร์
 pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 ```
 
-* Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
+* Wi-Fi: โหมดที่เลือกตอนตั้งค่า (auto = AP+STA / ap / sta), WPA2, ช่อง 6, สูงสุด 2 เครื่อง, AP ที่ IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
-  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
-* ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
+  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว ไม่มี endpoint สำหรับตั้งค่าบน Wi-Fi แล้ว (ตั้งผ่าน OTG เท่านั้น)
+* โหมด auto/sta: เมื่อกล่องต่อ Wi-Fi ของผู้ใช้ได้ จะประกาศ `motorboy-<id>.local` ผ่าน mDNS บนเครือข่ายนั้นด้วย
+* ตั้งค่าครั้งแรก/รีเซ็ต: ผ่าน USB (OTG) — กล่องที่ยังไม่ตั้งค่าจะรอที่ USB ตลอด กล่องที่ตั้งแล้วเปิดหน้าต่างบริการ 5 วินาทีหลังบูต (ดู `PROVISIONING_OTG.md`)
 * Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
   จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
 * Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
@@ -63,7 +65,7 @@ Kernel/Bootloader ที่รันอยู่บน ECU เป้าหมา
 
 ### โหมด demo (`nodemcuv2_demo`)
 
-- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, รหัสตั้งค่า `DEMO2026` (ไม่ใช้ `setup.json`)
+- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, ตั้งค่าครั้งแรกผ่าน OTG เช่นเดียวกับเครื่องจริง (ไม่มีรหัสพิเศษ)
 - Flash / DTC / Dump ตอบ `501` พร้อมข้อความว่าเป็นโหมดจำลอง
 - `pio run -e nodemcuv2_demo -t upload` แล้ว `-t uploadfs`
 - เวอร์ชันใช้สำหรับ OTA ทดสอบ: แก้ `MOTORBOY_VERSION` ทุกครั้งที่เปลี่ยน firmware (สคริปต์ `tools/publish_demo.py` จะไม่ publish ถ้าไบนารีเปลี่ยนแต่เวอร์ชันเดิม)
@@ -85,7 +87,8 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 ```
 
 * Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
-* ผู้ใช้กรอกรหัสตั้งค่าที่พิมพ์บนกล่องเพียงครั้งเดียว หลังจากนั้นเชื่อมอัตโนมัติ (รหัสผ่าน/Token เก็บในเครื่อง ไม่ฝังใน APK)
+* ตั้งค่าครั้งแรกผ่าน **USB/OTG** (`OtgProvisioner.kt` + `usb-serial-for-android`): เลือกโหมด Wi-Fi,
+  ค้นหาเครือข่ายจากกล่อง แล้วบันทึก token/AP ที่กล่องสุ่มให้ (Token เก็บในเครื่อง ไม่ฝังใน APK)
 * WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
   โดเมนอื่นถูกบล็อกทั้งหมด
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`

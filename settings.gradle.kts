@@ -16,6 +16,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // usb-serial-for-android is published through JitPack
+        maven(url = "https://jitpack.io")
     }
 }
 

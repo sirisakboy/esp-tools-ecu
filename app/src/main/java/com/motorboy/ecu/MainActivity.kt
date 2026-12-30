@@ -212,9 +212,13 @@ class MainActivity : ComponentActivity() {
                                     onConnectWifiWithPermissions = {
                                         withWifiPermission { viewModel.connectHardwareWifi() }
                                     },
-                                    onProvisionWithPermissions = { code ->
-                                        withWifiPermission { viewModel.provisionFirstTime(code) }
+                                    onProbeOtg = { info -> viewModel.otgProbe(info) },
+                                    onOtgScan = { viewModel.otgScan() },
+                                    onOtgProvision = { mode, ssid, pass, tok ->
+                                        viewModel.otgProvision(mode, ssid, pass, tok)
                                     },
+                                    onOtgFactoryReset = { tok -> viewModel.otgFactoryReset(tok) },
+                                    onOtgExit = { viewModel.otgExit() },
                                     onClearCredentials = { viewModel.clearCredentials() },
                                     onSaveOtaUrl = { url -> viewModel.saveOtaManifestUrl(url) },
                                     onCheckOta = { viewModel.checkOta() },
