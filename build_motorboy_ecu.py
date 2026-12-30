@@ -6,16 +6,16 @@ build_motorboy_ecu.py  --  MotorBoy ECU Ecosystem V4.1 builder
 
 Creates the project tree, packs it into MotorBoy_ECU_Ecosystem_V4.1.zip and (optionally)
 builds / uploads it. No Wi-Fi secret or app token is compiled into the firmware or the APK.
-Each box gets a one-time SETUP CODE (data/setup.json on LittleFS, printed here and in
-BUILD_INFO.txt). The app asks for that code once; the ECU then generates its own SSID,
-Wi-Fi password and app token, stores them in EEPROM and deletes setup.json.
+
+First-time setup is done over USB (OTG) from the Android app: the app picks the Wi-Fi
+role (the box broadcasts its own AP, joins the user's Wi-Fi, or both - see
+PROVISIONING_OTG.md), and the box then generates its own SSID, password and app token.
+There is no one-time setup code any more.
 
     python build_motorboy_ecu.py                       # generate folder + .zip
     python build_motorboy_ecu.py --build               # + pio run / buildfs / gradle assembleRelease
     python build_motorboy_ecu.py --build --upload      # + flash the ESP8266 (firmware + LittleFS)
     python build_motorboy_ecu.py --upload --port COM5  # explicit serial port
-
-The setup code is re-used on the next run (until --new-secrets rotates it).
 
 Only the Python standard library is required.
 """
@@ -24,9 +24,7 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import shutil
-import string
 import subprocess
 import sys
 import zipfile
@@ -34,7 +32,6 @@ from datetime import datetime
 
 VERSION = "4.1.0"
 PACKAGE = "MotorBoy_ECU_Ecosystem_V4.1"
-SETUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I: easy to read off the box
 PIO_ENV = "nodemcuv2"
 
 # --------------------------------------------------------------------------------------
@@ -52,9 +49,10 @@ FILES = {
 | `tools/make_ota_manifest.py` | สร้าง `manifest.json` สำหรับระบบอัปเดตผ่านอินเทอร์เน็ต |
 
 **ไม่มีค่าลับใน firmware หรือ APK**
-* `build_motorboy_ecu.py` สร้าง **รหัสตั้งค่าครั้งเดียว (SETUP CODE)** ต่อกล่อง → เขียนเป็น `data/setup.json` ใน LittleFS และพิมพ์ไว้ที่ `BUILD_INFO.txt` (ห้ามเผยแพร่)
-* ครั้งแรกที่เปิดแอป แอปจะเชื่อม Wi-Fi `MB-SETUP` (เปิดชั่วคราว) แล้วส่งรหัสนี้ไปที่ `POST /api/setup`
-* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) ลบ `setup.json` แล้วรีสตาร์ท
+* การตั้งค่าครั้งแรกและการรีเซ็ต ทำผ่าน **USB (OTG) จากแอปเท่านั้น** — โปรโตคอลอยู่ที่ `PROVISIONING_OTG.md` (root ของ repo)
+* ตอนตั้งค่า แอปเลือกบทบาท Wi-Fi ให้กล่อง: `auto` = ปล่อย Wi-Fi ตัวเอง (ตัวส่ง) **+** เข้า Wi-Fi ของผู้ใช้ (ตัวรับ, สั่ง `scan` ให้กล่องค้นหาเครือข่ายได้), `ap` = ปล่อย AP อย่างเดียว, `sta` = เข้า Wi-Fi เดิมอย่างเดียว
+* ECU สุ่ม SSID / รหัส Wi-Fi / Token เอง เก็บใน EEPROM (แยกจาก LittleFS จึงไม่หายตอน OTA) แล้วรีสตาร์ท
+* แก้ค่า Wi-Fi ทีหลังหรือรีเซ็ตกล่องที่ตั้งค่าแล้ว ต้องส่ง **token ปัจจุบัน** ผ่าน OTG (กล่องที่ถูกขโมยไปรีเซ็ตด้วยเครื่องอื่นไม่ได้)
 * แอปเก็บค่าที่ได้รับไว้ใน preferences ส่วนตัวของแอป (`allowBackup=false`)
 
 ## 1) ฮาร์ดแวร์
@@ -81,10 +79,11 @@ pio run -t upload          # เฟิร์มแวร์
 pio run -t uploadfs        # เว็บ UI (LittleFS: data/)
 ```
 
-* Wi-Fi: Hidden SSID, WPA2, ช่อง 6, สูงสุด 2 เครื่อง, IP `192.168.4.1`
+* Wi-Fi: โหมดที่เลือกตอนตั้งค่า (auto = AP+STA / ap / sta), WPA2, ช่อง 6, สูงสุด 2 เครื่อง, AP ที่ IP `192.168.4.1`
 * ความปลอดภัย: **ทุก Request** (รวมไฟล์สถิตและ `/update`) ต้องมี Header `X-MotorBoy-App: <token>`
-  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว
-* ยกเว้นเพียง `GET /api/setup/status` และ `POST /api/setup` (ใช้ได้เฉพาะตอนยังไม่ตั้งค่า; รหัสผิด 5 ครั้งล็อกจนกว่าจะรีสตาร์ท)
+  มิฉะนั้นตอบ `403 Forbidden` — ไม่รับ token ใน URL อีกแล้ว ไม่มี endpoint สำหรับตั้งค่าบน Wi-Fi แล้ว (ตั้งผ่าน OTG เท่านั้น)
+* โหมด auto/sta: เมื่อกล่องต่อ Wi-Fi ของผู้ใช้ได้ จะประกาศ `motorboy-<id>.local` ผ่าน mDNS บนเครือข่ายนั้นด้วย
+* ตั้งค่าครั้งแรก/รีเซ็ต: ผ่าน USB (OTG) — กล่องที่ยังไม่ตั้งค่าจะรอที่ USB ตลอด กล่องที่ตั้งแล้วเปิดหน้าต่างบริการ 5 วินาทีหลังบูต (ดู `PROVISIONING_OTG.md`)
 * Wake-up: ไบต์ `0x00` ที่ 129 baud = 69.8 ms LOW ตามด้วย ~120 ms HIGH แล้วกลับ 10400 bps
   จากนั้น `FE 04 72 8C` → `72 05 00 F0 99`
 * Live data: Table `0x11` / `0x17` (RPM, TPS, BAT, ECT, O2, IGN, INJ) — ตัวแปลงค่าปรับได้ผ่าน `POST /api/map`
@@ -106,7 +105,7 @@ Kernel/Bootloader ที่รันอยู่บน ECU เป้าหมา
 
 ### โหมด demo (`nodemcuv2_demo`)
 
-- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, รหัสตั้งค่า `DEMO2026` (ไม่ใช้ `setup.json`)
+- `-D MB_DEMO=1`: ค่าสดเป็นค่าจำลอง, ถือว่าเชื่อมกับ ECU แล้ว, ตั้งค่าครั้งแรกผ่าน OTG เช่นเดียวกับเครื่องจริง (ไม่มีรหัสพิเศษ)
 - Flash / DTC / Dump ตอบ `501` พร้อมข้อความว่าเป็นโหมดจำลอง
 - `pio run -e nodemcuv2_demo -t upload` แล้ว `-t uploadfs`
 - เวอร์ชันใช้สำหรับ OTA ทดสอบ: แก้ `MOTORBOY_VERSION` ทุกครั้งที่เปลี่ยน firmware (สคริปต์ `tools/publish_demo.py` จะไม่ publish ถ้าไบนารีเปลี่ยนแต่เวอร์ชันเดิม)
@@ -128,7 +127,8 @@ gradle wrapper --gradle-version 8.7     # ครั้งแรกเท่า�
 ```
 
 * Android 8–9: `WifiConfiguration` + `BroadcastReceiver` · Android 10+: `WifiNetworkSpecifier` + `bindProcessToNetwork`
-* ผู้ใช้กรอกรหัสตั้งค่าที่พิมพ์บนกล่องเพียงครั้งเดียว หลังจากนั้นเชื่อมอัตโนมัติ (รหัสผ่าน/Token เก็บในเครื่อง ไม่ฝังใน APK)
+* ตั้งค่าครั้งแรกผ่าน **USB/OTG** (`OtgProvisioner.kt` + `usb-serial-for-android`): เลือกโหมด Wi-Fi,
+  ค้นหาเครือข่ายจากกล่อง แล้วบันทึก token/AP ที่กล่องสุ่มให้ (Token เก็บในเครื่อง ไม่ฝังใน APK)
 * WebView ฉีด `X-MotorBoy-App` ให้ทุก GET ผ่าน `shouldInterceptRequest` และหน้าเว็บแนบ Header เองสำหรับ POST;
   โดเมนอื่นถูกบล็อกทั้งหมด
 * Dual-OTA: เมื่อมีเน็ต แอปโหลด `manifest.json` + ไฟล์ `.bin` (ตรวจ SHA-256) เก็บในเครื่อง แล้วยิงเข้า `/update`
@@ -428,6 +428,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven(url = "https://jitpack.io") // usb-serial-for-android
     }
 }
 rootProject.name = "MotorBoyECU"
@@ -448,7 +449,7 @@ android {
         applicationId = "com.motorboy.ecu"
         minSdk = 26
         targetSdk = 34
-        versionCode = 41
+        versionCode = 42
         versionName = "@@VERSION@@"
 
         buildConfigField("String", "MB_OTA_URL", "\"${prop("MB_OTA_URL")}\"")
@@ -479,6 +480,10 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // USB-OTG provisioning: talks to the ESP8266 USB serial port (CP210x / CH340 / FTDI / PL2303).
+    // v3.8.1: exact JitPack tag (v-prefixed) and built with compileSdk 34, matching this app
+    // (3.12.0 requires compileSdk 35 -> checkDebugAarMetadata fails).
+    implementation("com.github.mik3y:usb-serial-for-android:v3.8.1")
 }
 ''',
     'Android_App_Kotlin/app/src/main/AndroidManifest.xml': r'''<?xml version="1.0" encoding="utf-8"?>
@@ -498,6 +503,8 @@ dependencies {
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <uses-feature android:name="android.hardware.wifi" android:required="true" />
+    <!-- First-time setup and factory reset go through the USB port (OTG cable from the phone). -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -525,8 +532,26 @@ dependencies {
 
 import android.content.Context
 
-/** Per-device secrets issued by the ECU during first-time setup. */
-data class Credentials(val ssid: String, val pass: String, val token: String)
+/**
+ * Per-device secrets issued by the box during first-time setup over USB (OTG).
+ *
+ * Keys are written by [OtgProvisioner] once the box answers the provision command.
+ * "ssid"/"pass" are the legacy keys of the pre-OTG app; they are still read so an
+ * old install keeps working until re-provisioned.
+ */
+data class Credentials(
+    val apSsid: String,
+    val apPass: String,
+    val token: String,
+    val apHidden: Boolean = true,
+    /** Wi-Fi role stored on the box: "auto" (AP+STA), "ap" or "sta". */
+    val mode: String = "auto",
+    val staSsid: String = "",
+    /** IP to use for the STA-only role (empty = fall back to the box AP address). */
+    val staIp: String = ""
+) {
+    val host: String get() = if (mode == "sta" && staIp.isNotBlank()) staIp else Ecu.AP_HOST
+}
 
 /**
  * Stores the device secrets in this app's private preferences (not in the APK, not in the repo).
@@ -537,19 +562,35 @@ object CredentialStore {
 
     fun load(ctx: Context): Credentials? {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val ssid = p.getString("ssid", null) ?: return null
-        val pass = p.getString("pass", null) ?: return null
+        val ssid = p.getString("ap_ssid", null) ?: p.getString("ssid", null) ?: return null
+        val pass = p.getString("ap_pass", null) ?: p.getString("pass", null) ?: return null
         val token = p.getString("token", null) ?: return null
         if (ssid.isEmpty() || pass.length < 8 || token.length < 32) return null
-        return Credentials(ssid, pass, token)
+        return Credentials(
+            apSsid = ssid,
+            apPass = pass,
+            token = token,
+            apHidden = p.getBoolean("ap_hidden", true),
+            mode = p.getString("mode", "auto") ?: "auto",
+            staSsid = p.getString("sta_ssid", "") ?: "",
+            staIp = p.getString("sta_ip", "") ?: ""
+        )
     }
 
     fun save(ctx: Context, c: Credentials) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("ssid", c.ssid)
-            .putString("pass", c.pass)
+            .putString("ap_ssid", c.apSsid)
+            .putString("ap_pass", c.apPass)
             .putString("token", c.token)
+            .putBoolean("ap_hidden", c.apHidden)
+            .putString("mode", c.mode)
+            .putString("sta_ssid", c.staSsid)
+            .putString("sta_ip", c.staIp)
             .commit()
+    }
+
+    fun clear(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
     }
 }
 ''',
@@ -561,25 +602,51 @@ import java.net.URL
 
 /** Shared access point to the ESP8266 (always through the bound Wi-Fi network). */
 object Ecu {
-    const val HOST = "192.168.4.1"
-    const val BASE = "http://192.168.4.1"
     const val HEADER = "X-MotorBoy-App"
 
+    /** Default AP address; changed to a user network IP when the box runs in STA-only mode. */
+    const val AP_HOST = "192.168.4.1"
+
+    /**
+     * Host the box is reachable on right now:
+     *  - AP / AUTO mode: 192.168.4.1 (the box's own AP)
+     *  - STA-only mode : the IP on the user's Wi-Fi (entered at OTG provisioning; the box also
+     *    answers to "motorboy-<id>.local" via mDNS - resolve it with NsdManager if needed).
+     */
     @Volatile
-    var network: Network? = null
+    var host: String = AP_HOST
+
+    val base: String get() = "http://$host"
 
     /** Per-device app token, loaded from [CredentialStore] (never compiled into the APK). */
     @Volatile
     var token: String = ""
 
+    /**
+     * Wi-Fi network bound to this process (set by [WifiConnector]). All traffic to the box
+     * goes through it; null = the box AP is not joined right now.
+     */
+    @Volatile
+    var network: Network? = null
+
     /** Opens a connection to the ECU with the app secret header attached. */
     fun open(path: String, connectTimeout: Int = 6000, readTimeout: Int = 20000): HttpURLConnection {
-        val url = URL(BASE + path)
-        val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+        val url = URL(base + path)
+        val conn = (network?.openConnection(url) ?: defaultNetworkOpen(url)) as HttpURLConnection
         conn.setRequestProperty(HEADER, token)
         conn.connectTimeout = connectTimeout
         conn.readTimeout = readTimeout
         return conn
+    }
+
+    /**
+     * No bound ECU Wi-Fi: allowed ONLY in STA mode where the box lives on the phone's own
+     * network (host differs from the AP address). Never send the secret header to the box AP
+     * address through some other LAN - that would leak the token.
+     */
+    private fun defaultNetworkOpen(url: URL): java.net.URLConnection {
+        if (host == AP_HOST) throw IllegalStateException("ยังไม่เชื่อมกับ Wi-Fi ของกล่อง")
+        return url.openConnection()
     }
 }
 ''',
@@ -594,8 +661,9 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
-import android.text.InputType
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -614,9 +682,9 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import kotlin.concurrent.thread
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -626,14 +694,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var spinner: ProgressBar
     private lateinit var retry: Button
+    private lateinit var otgBtn: Button
 
     private lateinit var wifi: WifiConnector
     private lateinit var ota: OtaManager
+    private var otg: OtgProvisioner? = null
+
+    // OTG setup panel (first-time setup and reset - USB only, there is no MB-SETUP AP)
     private lateinit var setupPanel: LinearLayout
     private lateinit var setupStatus: TextView
-    private lateinit var codeInput: EditText
-    private lateinit var setupBtn: Button
-    private var setupBusy = false
+    private lateinit var staSsidInput: EditText
+    private lateinit var staPassInput: EditText
+    private lateinit var apSsidInput: EditText
+    private lateinit var apPassInput: EditText
+    private val modeButtons = mutableListOf<Button>()
+    private var otgMode = "auto"
+    private var otgApHidden = true
+    private var otgBusy = false
+    private var otgDeviceState: JSONObject? = null
+
     private var pageLoaded = false
     private var chooserCb: ValueCallback<Array<Uri>>? = null
 
@@ -706,6 +785,10 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.retry); visibility = View.GONE
             setOnClickListener { begin() }
         }
+        otgBtn = Button(this).apply {
+            text = "ตั้งค่า / รีเซ็ตผ่าน OTG (USB)"; visibility = View.GONE
+            setOnClickListener { showOtgSetup() }
+        }
         val brand = TextView(this).apply {
             text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
             setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
@@ -720,54 +803,268 @@ class MainActivity : AppCompatActivity() {
             addView(spinner, LinearLayout.LayoutParams(160, 160).apply { topMargin = 48; bottomMargin = 32 })
             addView(status)
             addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 32 })
+            addView(otgBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 16 })
         }
         root.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // first-time setup panel (shown only while the device has no credentials yet)
-        setupStatus = TextView(this).apply {
-            setTextColor(Color.parseColor("#ECEAF4")); textSize = 15f; gravity = Gravity.CENTER
-        }
-        codeInput = EditText(this).apply {
-            hint = "รหัสบนกล่อง เช่น ABCD-EFGH"
-            setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-            gravity = Gravity.CENTER; textSize = 20f
-        }
-        setupBtn = Button(this).apply {
-            text = "ตั้งค่ากล่อง"
-            setOnClickListener { runSetup() }
-        }
-        setupPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0A0A12"))
-            setPadding(48, 48, 48, 48)
-            visibility = View.GONE
-            addView(TextView(this@MainActivity).apply {
-                text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
-                setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            addView(setupStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
-            addView(codeInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 24 })
-            addView(setupBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 24 })
-        }
-        root.addView(setupPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(buildSetupPanel(), FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
 
         ContextCompat.registerReceiver(this, batteryRx, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (web.canGoBack()) web.goBack() else finish()
+                if (setupPanel.visibility == View.VISIBLE && CredentialStore.load(this@MainActivity) != null) {
+                    setupPanel.visibility = View.GONE
+                    begin()
+                } else if (web.canGoBack()) web.goBack() else finish()
             }
         })
         begin()
     }
 
+    // ------------------------------------------------------------------ OTG setup panel
+    private fun brandLabel(): TextView = TextView(this).apply {
+        text = "MOTORBOY"; setTextColor(Color.WHITE); textSize = 13f; letterSpacing = 0.14f
+        setBackgroundColor(Color.parseColor("#FF0033")); setPadding(24, 8, 24, 8)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun field(hint: String, secret: Boolean = false): EditText = EditText(this).apply {
+        this.hint = hint
+        setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER; textSize = 15f
+        if (secret) {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+    }
+
+    private fun buildSetupPanel(): LinearLayout {
+        setupStatus = TextView(this).apply {
+            setTextColor(Color.parseColor("#ECEAF4")); textSize = 14f; gravity = Gravity.CENTER
+        }
+        staSsidInput = field("ชื่อ Wi-Fi ที่จะให้กล่องเชื่อม (ค้นหาได้)")
+        staPassInput = field("รหัส Wi-Fi นั้น", secret = true)
+        apSsidInput = field("ชื่อ Wi-Fi ของกล่อง (ว่าง = สุ่มให้)")
+        apPassInput = field("รหัส Wi-Fi ของกล่อง (ว่าง = สุ่มให้)", secret = true)
+
+        fun modeBtn(label: String, value: String): Button = Button(this).apply {
+            text = label
+            setOnClickListener { otgMode = value; styleModeButtons() }
+            modeButtons.add(this)
+        }
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            addView(modeBtn("อัตโนมัติ", "auto"))
+            addView(modeBtn("กล่องปล่อย Wi-Fi", "ap"))
+            addView(modeBtn("เข้า Wi-Fi เดิม", "sta"))
+        }
+        val hiddenBtn = Button(this).apply {
+            text = "ซ่อนชื่อ Wi-Fi กล่อง: เปิด"
+            setOnClickListener { otgApHidden = !otgApHidden; text = if (otgApHidden) "ซ่อนชื่อ Wi-Fi กล่อง: เปิด" else "ซ่อนชื่อ Wi-Fi กล่อง: ปิด" }
+        }
+        val scanBtn = Button(this).apply {
+            text = "ค้นหา Wi-Fi จากกล่อง"
+            setOnClickListener { otgScan() }
+        }
+        val provisionBtn = Button(this).apply {
+            text = "ตั้งค่ากล่อง (บันทึกและรีสตาร์ท)"
+            setOnClickListener { otgProvision() }
+        }
+        val resetBtn = Button(this).apply {
+            text = "รีเซ็ตกล่องใหม่จากโรงงาน"
+            setOnClickListener { otgResetConfirm() }
+        }
+
+        setupPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0A0A12"))
+            setPadding(48, 48, 48, 48)
+            visibility = View.GONE
+            addView(brandLabel())
+            addView(setupStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
+            addView(modeRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 32 })
+            addView(hiddenBtn)
+            addView(staSsidInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 24 })
+            addView(scanBtn)
+            addView(staPassInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
+            addView(apSsidInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
+            addView(apPassInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 })
+            addView(provisionBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 144).apply { topMargin = 32 })
+            addView(resetBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 120).apply { topMargin = 16 })
+        }
+        styleModeButtons()
+        return setupPanel
+    }
+
+    private fun styleModeButtons() {
+        modeButtons.forEach { b ->
+            val active = when (b.text.toString()) {
+                "อัตโนมัติ" -> otgMode == "auto"
+                "กล่องปล่อย Wi-Fi" -> otgMode == "ap"
+                else -> otgMode == "sta"
+            }
+            b.setBackgroundColor(if (active) Color.parseColor("#00E5FF") else Color.parseColor("#222838"))
+            b.setTextColor(if (active) Color.BLACK else Color.WHITE)
+        }
+        val wantSta = otgMode != "ap"
+        val wantAp = otgMode != "sta"
+        staSsidInput.isEnabled = wantSta
+        staPassInput.isEnabled = wantSta
+        apSsidInput.isEnabled = wantAp
+        apPassInput.isEnabled = wantAp
+    }
+
+    private fun setupMsg(msg: String) {
+        setupStatus.text = msg
+    }
+
+    private fun otgFail(msg: String) {
+        otgBusy = false
+        setupMsg("ตั้งค่าไม่สำเร็จ: $msg")
+    }
+
+    /** Shows the OTG wizard and starts the USB handshake. */
+    private fun showOtgSetup() {
+        overlay.visibility = View.GONE
+        setupPanel.visibility = View.VISIBLE
+        otgBusy = false
+        setupMsg("เสียบกล่องเข้ากับมือถือด้วยสาย OTG แล้วเปิดกล่อง\nแอปจะเชื่อมผ่าน OTG ให้อัตโนมัติ (การตั้งค่าครั้งแรกและการรีเซ็ต ทำได้ทาง USB เท่านั้น)")
+        val p = otg ?: OtgProvisioner(this).also { otg = it }
+        if (otgDeviceState != null) { setupMsg(readyMessage(otgDeviceState!!)); return }
+        p.requestPermission { granted ->
+            runOnUiThread {
+                if (!granted) { otgFail("ไม่ได้รับอนุญาตให้ใช้ USB"); return@runOnUiThread }
+                otgConnect()
+            }
+        }
+    }
+
+    private fun readyMessage(j: JSONObject): String {
+        val provisioned = j.optString("state") == "provisioned"
+        val haveToken = CredentialStore.load(this) != null
+        return when {
+            !provisioned -> "กล่องพร้อมตั้งค่า (ยังไม่เคยตั้ง) — เลือกโหมด Wi-Fi แล้วกด “ตั้งค่ากล่อง”"
+            haveToken -> "กล่องถูกตั้งค่าไว้แล้ว (มี token ในเครื่องนี้) — แก้ค่า Wi-Fi ได้เลย หรือรีเซ็ตใหม่"
+            else -> "กล่องถูกตั้งค่าไว้กับ token อื่น — แก้ค่า/รีเซ็ตต้องใช้ token เดิม (ถ้าลืม ต้องกู้ค่าจากเครื่องที่ตั้งค่าไว้)"
+        }
+    }
+
+    private fun otgConnect() {
+        if (otgBusy) return
+        otgBusy = true
+        setupMsg("กำลังเชื่อม OTG... (ถ้าไม่ตอบ ให้ถอด-เสียบสาย USB ใหม่)")
+        otg?.connect { j ->
+            runOnUiThread {
+                otgBusy = false
+                if (j == null || !j.optBoolean("ok", false)) {
+                    otgFail(j?.optString("error", "ติดต่อกล่องผ่าน USB ไม่ได้") ?: "ติดต่อกล่องผ่าน USB ไม่ได้")
+                    return@runOnUiThread
+                }
+                otgDeviceState = j
+                if (j.optString("state") == "provisioned") {
+                    val c = CredentialStore.load(this)
+                    if (c != null) Ecu.token = c.token
+                }
+                setupMsg(readyMessage(j))
+            }
+        }
+    }
+
+    private fun otgScan() {
+        if (otgBusy) return
+        otgBusy = true
+        setupMsg("สั่งกล่องค้นหา Wi-Fi รอบตัว...")
+        otg?.scan { nets ->
+            runOnUiThread {
+                otgBusy = false
+                if (nets.isEmpty()) { otgFail("ไม่พบเครือข่าย (ลองกดเชื่อม OTG ใหม่ก่อนค้นหา)"); return@runOnUiThread }
+                val names = nets.map { n -> "${n.ssid}  (${n.rssi} dBm${if (n.auth) "" else ", เปิด"})" }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle("เลือก Wi-Fi ที่กล่องเห็น")
+                    .setItems(names) { _, which -> staSsidInput.setText(nets[which].ssid) }
+                    .setNegativeButton("ยกเลิก", null)
+                    .show()
+                setupMsg("เลือก Wi-Fi แล้วกรอกรหัส แล้วกด “ตั้งค่ากล่อง”")
+            }
+        }
+    }
+
+    private fun otgProvision() {
+        if (otgBusy) return
+        val apSsid = apSsidInput.text.toString().trim()
+        val apPass = apPassInput.text.toString()
+        val staSsid = staSsidInput.text.toString().trim()
+        val staPass = staPassInput.text.toString()
+        if (otgMode != "ap" && (staSsid.isEmpty() || staPass.length < 8)) {
+            setupMsg("ต้องระบุชื่อ Wi-Fi และรหัส (อย่างน้อย 8 ตัว) ที่จะให้กล่องเชื่อม"); return
+        }
+        if (otgMode != "sta" && apPass.isNotEmpty() && apPass.length < 8) {
+            setupMsg("รหัส Wi-Fi ของกล่องต้องยาวอย่างน้อย 8 ตัว (หรือเว้นว่างให้กล่องสุ่มให้)"); return
+        }
+        otgBusy = true
+        setupMsg("กำลังบันทึกค่าลงกล่อง... (กล่องจะรีสตาร์ทเอง)")
+        val c = CredentialStore.load(this)
+        otg?.provision(otgMode, apSsid, apPass, staSsid, staPass, otgApHidden, c?.token) { j ->
+            runOnUiThread {
+                otgBusy = false
+                if (j == null || !j.optBoolean("ok", false)) {
+                    otgFail(j?.optString("error", "กล่องไม่ยอมรับค่า") ?: "กล่องไม่ยอมรับค่า")
+                    return@runOnUiThread
+                }
+                val ap = j.optJSONObject("ap") ?: JSONObject()
+                val saved = Credentials(
+                    apSsid = ap.optString("ssid", apSsid),
+                    apPass = ap.optString("pass", apPass).ifBlank { apPass },
+                    token = j.optString("token", ""),
+                    apHidden = ap.optBoolean("hidden", otgApHidden),
+                    mode = j.optString("mode", otgMode),
+                    staSsid = staSsid,
+                    staIp = ""
+                )
+                CredentialStore.save(this, saved)
+                otgDeviceState = null
+                setupPanel.visibility = View.GONE
+                otg?.close()
+                begin()  // the box reboots with the new Wi-Fi; the normal connect flow takes over
+            }
+        }
+    }
+
+    private fun otgResetConfirm() {
+        AlertDialog.Builder(this)
+            .setTitle("รีเซ็ตกล่อง?")
+            .setMessage("ลบชื่อ Wi-Fi, รหัส และ token ทั้งหมด แล้วตั้งค่าใหม่จากโรงงาน (กล่องจะรีสตาร์ท)\nกล่องที่ตั้งค่าแล้วต้องใช้ token ของเครื่องนี้ถึงจะรีเซ็ตได้")
+            .setPositiveButton("รีเซ็ต") { _, _ -> otgReset() }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun otgReset() {
+        if (otgBusy) return
+        otgBusy = true
+        setupMsg("กำลังรีเซ็ตกล่อง...")
+        val c = CredentialStore.load(this)
+        otg?.factoryReset(c?.token) { j ->
+            runOnUiThread {
+                otgBusy = false
+                if (j == null || !j.optBoolean("ok", false)) {
+                    otgFail(j?.optString("error", "รีเซ็ตไม่สำเร็จ") ?: "รีเซ็ตไม่สำเร็จ")
+                    return@runOnUiThread
+                }
+                CredentialStore.clear(this)
+                Ecu.token = ""
+                otgDeviceState = null
+                setupMsg("รีเซ็ตแล้ว — กล่องกลับเป็นของใหม่ ตั้งค่าใหม่ได้เลย")
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ flow
     private fun begin() {
         retry.visibility = View.GONE
+        otgBtn.visibility = View.GONE
         spinner.visibility = View.VISIBLE
         overlay.visibility = View.VISIBLE
         status.text = getString(R.string.connecting)
@@ -779,92 +1076,120 @@ class MainActivity : AppCompatActivity() {
         if (missing.isEmpty()) startWifi() else permissions.launch(missing.toTypedArray())
     }
 
+    /**
+     * Auto-detect connect: in "auto"/"ap" the box always broadcasts its own AP, so the phone
+     * joins it first. In "sta" (no AP) the box lives on the user's Wi-Fi and is found there
+     * through mDNS ("motorboy-<id>.local"). If the AP join fails we also try mDNS before
+     * giving up (the box may be reachable on the home network even in auto mode).
+     */
     private fun startWifi() {
         val c = CredentialStore.load(this)
         if (c == null) {
-            showSetup()
+            showOtgSetup()
             return
         }
         Ecu.token = c.token
-        wifi = WifiConnector(this, c.ssid, c.pass)
-        wifi.connect { state, detail ->
-            when (state) {
-                WifiConnector.State.CONNECTING -> status.text = getString(R.string.connecting)
-                WifiConnector.State.CONNECTED -> onConnected()
-                WifiConnector.State.LOST -> if (!pageLoaded) showFailure(getString(R.string.failed) + " ($detail)")
-                WifiConnector.State.FAILED -> showFailure(getString(R.string.failed) + " ($detail)")
+        Ecu.host = c.host
+        if (c.mode != "sta" && c.apSsid.isNotEmpty()) {
+            wifi = WifiConnector(this, c.apSsid, c.apPass, hidden = c.apHidden)
+            wifi.connect { state, detail ->
+                when (state) {
+                    WifiConnector.State.CONNECTING -> status.text = getString(R.string.connecting)
+                    WifiConnector.State.CONNECTED -> onConnected()
+                    WifiConnector.State.LOST -> if (!pageLoaded) { if (!discoverBox()) showFailure(getString(R.string.failed) + " ($detail)") }
+                    WifiConnector.State.FAILED -> if (!discoverBox()) showFailure(getString(R.string.failed) + " ($detail)")
+                }
             }
+        } else {
+            // STA-only: the phone must already be on the same Wi-Fi; find the box with mDNS.
+            if (!discoverBox()) showFailure("ค้นหากล่องบนเครือข่ายไม่สำเร็จ (มือถือต้องอยู่ Wi-Fi เดียวกับกล่อง)")
         }
+    }
+
+    // ------------------------------------------------------------------ mDNS discovery (STA / fallback)
+    private var nsd: NsdManager? = null
+    private var nsdListener: NsdManager.DiscoveryListener? = null
+    private var nsdBusy = false
+
+    /**
+     * Finds "motorboy-*.local" (HTTP) on the current network and opens the page on it.
+     * Returns false when discovery cannot even start. A 20 s timeout reports failure.
+     */
+    private fun discoverBox(): Boolean {
+        if (pageLoaded) return false
+        if (nsdBusy) return true
+        val manager = try {
+            (getSystemService(Context.NSD_SERVICE) as NsdManager)
+        } catch (e: Exception) {
+            return false
+        }
+        nsdBusy = true
+        nsd = manager
+        status.text = getString(R.string.connecting) + " · ค้นหากล่องบนเครือข่าย..."
+        val timeout = android.os.Handler(android.os.Looper.getMainLooper())
+        val fail = Runnable {
+            if (!nsdBusy || pageLoaded) return@Runnable
+            nsdBusy = false
+            stopDiscovery()
+            showFailure("ไม่พบกล่องบนเครือข่ายนี้ (โหมดเข้า Wi-Fi เดิม: มือถือต้องอยู่ Wi-Fi เดียวกับกล่อง)")
+        }
+        timeout.postDelayed(fail, 20_000)
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onServiceFound(service: NsdServiceInfo) {
+                if (!service.serviceName.startsWith("motorboy")) return
+                manager.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        val ip = info.host?.hostAddress ?: return
+                        timeout.removeCallbacks(fail)
+                        nsdBusy = false
+                        stopDiscovery()
+                        Ecu.host = ip
+                        onConnected()
+                    }
+
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                        // keep scanning; the discovery timeout is the safety net
+                    }
+                })
+            }
+
+            override fun onServiceLost(service: NsdServiceInfo) {}
+            override fun onDiscoveryStarted(serviceType: String) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                timeout.removeCallbacks(fail)
+                nsdBusy = false
+                showFailure("ค้นหากล่องบนเครือข่ายไม่สำเร็จ (รหัส $errorCode)")
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+        try {
+            manager.discoverServices("_http._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+            nsdListener = listener
+            return true
+        } catch (e: Exception) {
+            timeout.removeCallbacks(fail)
+            nsdBusy = false
+            return false
+        }
+    }
+
+    private fun stopDiscovery() {
+        val manager = nsd ?: return
+        val listener = nsdListener
+        nsd = null
+        nsdListener = null
+        if (listener != null) runCatching { manager.stopServiceDiscovery(listener) }
     }
 
     private fun onConnected() {
         status.text = getString(R.string.connected)
         overlay.visibility = View.GONE
         if (!pageLoaded) {
-            web.loadUrl(Ecu.BASE + "/", mapOf(Ecu.HEADER to Ecu.token))
+            web.loadUrl(Ecu.base + "/", mapOf(Ecu.HEADER to Ecu.token))
         } else {
             web.reload()
-        }
-    }
-
-    // ------------------------------------------------------------------ first-time setup
-    private fun showSetup() {
-        overlay.visibility = View.GONE
-        setupPanel.visibility = View.VISIBLE
-        setupBtn.isEnabled = true
-        setupStatus.text = "ตั้งค่ากล่องครั้งแรก\nกรอกรหัสที่พิมพ์ไว้บนกล่อง ECU\n(ต้องอยู่ใกล้กล่องและเปิดกุญแจ)\n\nถ้าเชื่อมไม่ได้อัตโนมัติ: เปิด Wi-Fi ของมือถือ เลือก MB-SETUP แล้วกลับมากดตั้งค่า"
-    }
-
-    private fun setupFailed(msg: String) {
-        setupBusy = false
-        setupBtn.isEnabled = true
-        setupStatus.text = "ตั้งค่าไม่สำเร็จ: $msg"
-    }
-
-    /** Joins the open MB-SETUP AP, sends the one-time code, stores the issued secrets. */
-    private fun runSetup() {
-        if (setupBusy) return
-        val code = codeInput.text.toString().trim()
-        if (code.length < 6) { setupStatus.text = "รหัสสั้นเกินไป"; return }
-        setupBusy = true
-        setupBtn.isEnabled = false
-        setupStatus.text = "กำลังเชื่อมต่อ MB-SETUP..."
-        val setupNet = WifiConnector(this, "MB-SETUP", "", hidden = false)
-        setupNet.connect { state, detail ->
-            when (state) {
-                WifiConnector.State.CONNECTING -> Unit
-                WifiConnector.State.CONNECTED -> if (setupBusy) thread(name = "mb-setup") { postSetup(code, setupNet) }
-                WifiConnector.State.LOST, WifiConnector.State.FAILED -> if (setupBusy) setupFailed("เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)")
-            }
-        }
-    }
-
-    private fun postSetup(code: String, net: WifiConnector) {
-        try {
-            val c = Ecu.open("/api/setup", 6000, 15000)
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            c.outputStream.use { it.write(JSONObject().put("code", code).toString().toByteArray(Charsets.UTF_8)) }
-            val http = c.responseCode
-            val body = (if (http in 200..299) c.inputStream else c.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            c.disconnect()
-            val j = JSONObject(body)
-            if (http != 200 || !j.optBoolean("ok", false)) {
-                runOnUiThread { setupFailed(j.optString("error", "HTTP $http")) }
-                return
-            }
-            CredentialStore.save(this, Credentials(j.getString("ssid"), j.getString("pass"), j.getString("token")))
-            runOnUiThread {
-                setupBusy = false
-                net.disconnect()
-                setupPanel.visibility = View.GONE
-                codeInput.setText("")
-                begin()  // the ECU restarts with the new Wi-Fi; the normal connect flow takes over
-            }
-        } catch (e: Exception) {
-            runOnUiThread { net.disconnect(); setupFailed(e.message ?: "ผิดพลาด") }
         }
     }
 
@@ -872,6 +1197,7 @@ class MainActivity : AppCompatActivity() {
         overlay.visibility = View.VISIBLE
         spinner.visibility = View.GONE
         retry.visibility = View.VISIBLE
+        otgBtn.visibility = View.VISIBLE
         status.text = msg
     }
 
@@ -898,6 +1224,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(batteryRx) }
         if (::wifi.isInitialized) wifi.disconnect()
+        stopDiscovery()
+        otg?.dispose()
         web.destroy()
         super.onDestroy()
     }
@@ -1104,6 +1432,10 @@ class OtaManager(
 
     private fun download(net: Network, url: String, sha: String, target: File, progress: (Int) -> Unit) {
         val tmp = File(dir, target.name + ".part")
+        if (sha.isBlank()) {
+            // H5: a manifest without sha256 is rejected - never install an unverified binary
+            throw IllegalStateException("Manifest ไม่ระบุ sha256 ปฏิเสธการอัปเดต")
+        }
         val c = open(net, url)
         try {
             if (c.responseCode != 200) throw IllegalStateException("ดาวน์โหลดล้มเหลว HTTP ${c.responseCode}")
@@ -1128,7 +1460,7 @@ class OtaManager(
                 }
             }
             val hex = md.digest().joinToString("") { "%02x".format(it) }
-            if (sha.isNotBlank() && !hex.equals(sha.trim(), ignoreCase = true)) {
+            if (!hex.equals(sha.trim(), ignoreCase = true)) {
                 tmp.delete()
                 throw IllegalStateException("SHA-256 ไม่ตรง ไฟล์อาจเสียหาย")
             }
@@ -1504,6 +1836,7 @@ class OtgProvisioner(private val ctx: Context) {
     'Android_App_Kotlin/app/src/main/java/com/motorboy/ecu/SecureWebViewClient.kt': r'''package com.motorboy.ecu
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -1523,9 +1856,11 @@ class SecureWebViewClient(
         ByteArrayInputStream(body.toByteArray())
     )
 
+    private fun currentHost(): String = Uri.parse(Ecu.base).host ?: Ecu.host
+
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url
-        if (uri.host != Ecu.HOST) return reply(403, "Blocked", "blocked")
+        if (uri.host != currentHost()) return reply(403, "Blocked", "blocked")
         // Non-GET requests (fetch POST/upload) are not interceptable; the page JS adds the header itself.
         if (!request.method.equals("GET", ignoreCase = true)) return null
         return try {
@@ -1547,7 +1882,7 @@ class SecureWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        request.url.host != Ecu.HOST
+        request.url.host != currentHost()
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onPage(true)
     override fun onPageFinished(view: WebView, url: String?) = onPage(false)
@@ -1575,11 +1910,11 @@ import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 
 /**
- * Dual-version automatic Wi-Fi join for the hidden MotorBoy SSID.
+ * Dual-version automatic Wi-Fi join for the box's own AP (credentials from [CredentialStore],
+ * issued during OTG provisioning).
  *  - Android 8-9  (API 26-28): WifiConfiguration + BroadcastReceiver
  *  - Android 10+  (API 29+)  : WifiNetworkSpecifier + bindProcessToNetwork
- * The password comes from [CredentialStore] (per device). An empty [pass] means an open
- * network, which is used only for the one-time setup AP ("MB-SETUP").
+ * An empty [pass] would mean an open network (supported for completeness; the box's AP is WPA2).
  */
 class WifiConnector(
     context: Context,
@@ -1866,13 +2201,13 @@ build_flags =
 [env:nodemcuv2]
 board = nodemcuv2
 
-; Demo firmware for bench / app / OTA tests (no K-Line). Setup code: DEMO2026.
+; Demo firmware for bench / app / OTA tests (no K-Line). First-time setup via OTG like a real box.
 ; Bump MOTORBOY_VERSION whenever this env changes: the app skips a manifest with an unchanged version.
 [env:nodemcuv2_demo]
 board = nodemcuv2
 build_flags =
     -D MB_DEMO=1
-    -D MOTORBOY_VERSION=\"demo-0.1.0\"
+    -D MOTORBOY_VERSION=\"demo-0.2.0\"
     -D PIO_FRAMEWORK_ARDUINO_ESPRESSIF_SDK305
     -Wall
     -Wno-unused-variable
@@ -3021,9 +3356,14 @@ inline bool fix(const char* path, Algo want, Report& r) {
 
 namespace cfg {
 
+// Building ecu_src directly (CI) leaves the builder's @@VERSION@@ placeholder unresolved;
+// report a clean version string instead of the literal placeholder.
+inline const char* versionString() {
+  return (MOTORBOY_VERSION[0] == '@') ? "0.0.0-dev" : MOTORBOY_VERSION;
+}
+
 // ---------- Wi-Fi ----------
-constexpr uint8_t  WIFI_CHANNEL   = 6;
-constexpr bool     WIFI_HIDDEN    = true;   // Hidden SSID
+constexpr uint8_t  WIFI_CHANNEL   = 6;   // channel of the box's own AP
 constexpr uint8_t  WIFI_MAX_CLIENTS = 2;
 
 // ---------- K-Line (Honda ISO 9141-2 style, 10400 bps, 8N1) ----------
@@ -3070,6 +3410,17 @@ constexpr uint32_t ERASE_TIMEOUT_MS = 45000;
 // ---------- Battery gates (ECU side, volts) ----------
 constexpr float BAT_READY_V = 12.1f;  // > ready
 constexpr float BAT_CRIT_V  = 11.5f;  // <= critical : flashing forbidden
+
+// ---------- First-time setup / service over USB (OTG from the app) ----------
+// UART0 stays on the USB pins after boot until the K-Line transport takes it over
+// (Serial.swap() in kline.h). The Android app talks a one-line-per-JSON protocol,
+// see PROVISIONING_OTG.md at the repo root.
+constexpr uint32_t OTG_BAUD       = 115200;  // USB serial speed while UART0 is on the USB pins
+constexpr uint16_t OTG_WINDOW_MS  = 5000;    // provisioned device: service window after boot
+constexpr uint8_t  OTG_PROTO      = 1;       // protocol version (app must match)
+constexpr bool     AP_HIDDEN_DEFAULT = true; // own AP hidden unless provisioning says otherwise
+constexpr uint8_t  SCAN_MAX          = 15;   // networks returned by {"cmd":"scan"}
+constexpr uint16_t SCAN_TIMEOUT_MS   = 6000;
 
 // ---------- Files ----------
 constexpr char F_UPLOAD[] = "/upload.bin";
@@ -3281,28 +3632,47 @@ class FlashJob {
     if (done < total) return;
     file_.close();
     if (kind == JobKind::Dump) {
-      if (!LittleFS.exists(cfg::F_BACKUP)) copyFile(cfg::F_DUMP, cfg::F_BACKUP);
+      if (!LittleFS.exists(cfg::F_BACKUP)) {
+        if (!copyFile(cfg::F_DUMP, cfg::F_BACKUP)) return fail("สำรอง /backup_orig.bin ไม่สำเร็จ (พื้นที่เต็ม?)");
+      }
+      if (!backupOk()) return fail("ไฟล์สำรองไม่ครบถ้วน อย่าใช้ Recovery จากไฟล์นี้ — ดูดใหม่ก่อนแฟลช");
       setMsg("ดูดไฟล์สำเร็จ");
       state = JobState::Done;
       phase = Phase::End;
       return;
     }
+    // The backup was just read straight from the ECU: verify it is complete BEFORE
+    // the erase phase - an incomplete backup plus a failed write would be unrecoverable.
+    if (kind == JobKind::Flash && !backupOk())
+      return fail("สำรองไฟล์เดิมไม่ครบ ยกเลิกก่อนลบ (ยังไม่ได้ลบ)");
     beginEnter();
   }
 
-  void copyFile(const char* from, const char* to) {
+  // Backup completeness gate: /backup_orig.bin must exist and match the flash size.
+  bool backupOk() {
+    File f = LittleFS.open(cfg::F_BACKUP, "r");
+    if (!f) return false;
+    bool ok = f.size() == total && total > 0;
+    f.close();
+    return ok;
+  }
+
+  bool copyFile(const char* from, const char* to) {
     File a = LittleFS.open(from, "r");
+    if (!a) return false;
     File b = LittleFS.open(to, "w");
-    if (!a || !b) { if (a) a.close(); if (b) b.close(); return; }
+    if (!b) { a.close(); return false; }
     uint8_t buf[256];
+    bool ok = true;
     while (a.available()) {
       size_t n = a.read(buf, sizeof(buf));
-      if (!n) break;
-      b.write(buf, n);
+      if (!n) { ok = false; break; }
+      if (b.write(buf, n) != n) { ok = false; break; }
       yield();
     }
     a.close();
     b.close();
+    return ok;
   }
 
   void beginEnter() {
@@ -3684,40 +4054,56 @@ struct Data {
 
 }  // namespace live
 ''',
-    'ESP8266_Firmware/include/provision.h': r'''// Per-device secrets: Wi-Fi SSID / password and the app token.
+    'ESP8266_Firmware/include/provision.h': r'''// Per-device secrets: app token + Wi-Fi configuration (v2, provisioned over USB/OTG).
 //
 // Nothing secret is compiled into the firmware image, so a released .bin can be published.
-// Secrets live in the EEPROM sector (flash 0x405FB000, the sector after LittleFS). That sector is separate from LittleFS,
-// so an LittleFS OTA (UI update) does not erase them. Factory setup writes /setup.json into
-// LittleFS (one-time setup code printed on the box). The app sends the code once; the device
-// then generates the secrets, stores them, deletes /setup.json and reboots.
+// Secrets live in the EEPROM sector (flash 0x405FB000, the sector after LittleFS). That sector
+// is separate from LittleFS, so a LittleFS OTA (UI update) does not erase them.
+//
+// Provisioning model (v2 - "MBK2" record):
+//   * A factory device (no valid EEPROM record) speaks ONLY on the USB port (UART0, 115200).
+//     The Android app provisions it over OTG (protocol: PROVISIONING_OTG.md at the repo root).
+//     There is no setup.json, no one-time setup code and no "MB-SETUP" open AP any more.
+//   * During provisioning the app picks the Wi-Fi role of the box:
+//       auto = the box broadcasts its own AP *and* joins the user's Wi-Fi (STA) - default
+//       ap   = the box broadcasts its own AP only  (ตัวส่ง)
+//       sta  = the box joins the user's Wi-Fi only (ตัวรับ)
+//   * The device generates its own token (32 hex chars) at first provisioning.
+//     Re-configuring Wi-Fi or factory reset over OTG on a provisioned device requires the
+//     current token, so plugging a stolen box into another phone cannot wipe/reclaim it.
+//   * A corrupted or missing record simply means "factory state" again: the box is
+//     re-provisionable over OTG (fixes the old locked-out-forever failure mode).
 #pragma once
 #include <Arduino.h>
 #include <EEPROM.h>
-#include <LittleFS.h>
 #include <stddef.h>
-#include <ctype.h>
 #include <string.h>
 
 namespace prov {
 
-static const char* kSetupFile = "/setup.json";
-static const char* kSetupSsid = "MB-SETUP";  // open AP used only until setup is done
-static const uint32_t kMagic = 0x4D424B31UL;  // "MBK1"
+enum WifiMode : uint8_t { MODE_AUTO = 0, MODE_AP = 1, MODE_STA = 2 };
+
+static const uint32_t kMagic = 0x4D424B32UL;  // "MBK2"
 
 struct Record {
   uint32_t magic;
-  char ssid[33];
-  char pass[65];
+  uint8_t wifiMode;
+  uint8_t apHidden;
+  char apSsid[33];
+  char apPass[65];
+  char staSsid[33];
+  char staPass[65];
   char token[65];
   uint32_t crc;
 };
 
 struct Secrets {
-  String ssid, pass, token;
+  String apSsid, apPass, staSsid, staPass, token;
+  uint8_t wifiMode = MODE_AUTO;
+  bool apHidden = true;
 };
 
-static bool ready = false;  // true once the EEPROM record is valid
+static bool ready = false;  // true once the EEPROM record is valid (token present)
 static Secrets cur;
 
 inline uint32_t crc32(const uint8_t* d, size_t n) {
@@ -3733,36 +4119,6 @@ inline uint32_t hwRandom() {  // ESP8266 hardware RNG register
   return *reinterpret_cast<volatile uint32_t*>(0x3FF20E44UL);
 }
 
-inline bool loadSecrets() {
-  EEPROM.begin(sizeof(Record));
-  Record r;
-  EEPROM.get(0, r);
-  ready = false;
-  if (r.magic != kMagic) return false;
-  if (crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc)) != r.crc) return false;
-  r.ssid[32] = r.pass[64] = r.token[64] = 0;
-  cur.ssid = r.ssid;
-  cur.pass = r.pass;
-  cur.token = r.token;
-  ready = cur.token.length() >= 32 && cur.ssid.length() > 0;
-  return ready;
-}
-
-inline bool saveSecrets(const Secrets& s) {
-  if (s.ssid.length() > 32 || s.pass.length() < 8 || s.pass.length() > 63 || s.token.length() < 32 || s.token.length() > 64) return false;
-  Record r;
-  memset(&r, 0, sizeof(r));
-  r.magic = kMagic;
-  strncpy(r.ssid, s.ssid.c_str(), 32);
-  strncpy(r.pass, s.pass.c_str(), 64);
-  strncpy(r.token, s.token.c_str(), 64);
-  r.crc = crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc));
-  EEPROM.begin(sizeof(Record));
-  EEPROM.put(0, r);
-  if (!EEPROM.commit()) return false;
-  return loadSecrets();
-}
-
 // Random values from the hardware RNG (SSID suffix, Wi-Fi password, app token).
 inline String randomHex(size_t n) {
   String out;
@@ -3776,68 +4132,106 @@ inline String randomHex(size_t n) {
 
 inline String randomPass(size_t n) {
   static const char alphabet[] = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const uint32_t m = (uint32_t)(sizeof(alphabet) - 1);            // 55
+  const uint32_t lim = (uint32_t)((0x100000000ULL / m) * m) - 1;  // largest v with v % m unbiased
   String out;
   while (out.length() < n) {
     uint32_t v = hwRandom();
-    out += alphabet[v % (sizeof(alphabet) - 1)];
+    if (v > lim) continue;  // rejection sampling: no modulo bias
+    out += alphabet[v % m];
   }
   return out;
 }
 
 inline Secrets generate() {
   Secrets s;
-  s.ssid = "MB-" + randomHex(8);
-  s.pass = randomPass(16);
+  s.apSsid = "MB-" + randomHex(8);
+  s.apPass = randomPass(16);
   s.token = randomHex(32);
+  s.wifiMode = MODE_AUTO;
+  s.apHidden = true;
   return s;
 }
 
-// Setup code: stored by the factory build as {"code":"XXXX-XXXX"}. Compared case-insensitively,
-// ignoring '-' and spaces.
-inline String normalizeCode(const String& in) {
-  String out;
-  for (size_t i = 0; i < in.length(); i++) {
-    char c = in[i];
-    if (c == '-' || c == ' ') continue;
-    out += (char)toupper(c);
+inline bool loadSecrets() {
+  EEPROM.begin(sizeof(Record));
+  Record r;
+  EEPROM.get(0, r);
+  ready = false;
+  if (r.magic != kMagic) return false;
+  if (crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc)) != r.crc) return false;
+  r.apSsid[32] = r.apPass[64] = r.staSsid[32] = r.staPass[64] = r.token[64] = 0;
+  cur.apSsid = r.apSsid;
+  cur.apPass = r.apPass;
+  cur.staSsid = r.staSsid;
+  cur.staPass = r.staPass;
+  cur.token = r.token;
+  cur.wifiMode = (r.wifiMode <= (uint8_t)MODE_STA) ? (uint8_t)r.wifiMode : (uint8_t)MODE_AUTO;
+  cur.apHidden = r.apHidden != 0;
+  ready = cur.token.length() >= 32;
+  return ready;
+}
+
+// Validation depends on the Wi-Fi role:
+//   AP / AUTO : the box broadcasts its own network -> AP credentials required
+//   STA       : the box joins an existing network  -> STA credentials required
+//   any       : a configured STA network always needs a password (open networks unsupported)
+inline bool validForSave(const Secrets& s) {
+  if (s.token.length() < 32 || s.token.length() > 64) return false;
+  if (s.wifiMode > MODE_STA) return false;
+  if (s.wifiMode != MODE_STA) {
+    if (s.apSsid.length() == 0 || s.apSsid.length() > 32) return false;
+    if (s.apPass.length() < 8 || s.apPass.length() > 63) return false;
   }
-  return out;
+  if (s.wifiMode == MODE_STA && (s.staSsid.length() == 0 || s.staSsid.length() > 32)) return false;
+  if (s.staSsid.length() > 0 && (s.staPass.length() < 8 || s.staPass.length() > 63)) return false;
+  return true;
 }
 
-#ifdef MB_DEMO
-// Demo build only: a fixed, public setup code and no setup.json, so a demo board can be
-// provisioned after a plain USB flash. Never used by a real firmware.
-static const char* kDemoCode = "DEMO2026";
-inline bool setupPending() { return !ready; }
-#else
-inline bool setupPending() { return LittleFS.exists(kSetupFile); }
-#endif
-
-inline bool codeMatchesFile(const String& entered) {
-  File f = LittleFS.open(kSetupFile, "r");
-  if (!f) return false;
-  String body = f.readString();
-  f.close();
-  int k = body.indexOf("\"code\"");
-  if (k < 0) return false;
-  int q1 = body.indexOf('"', body.indexOf(':', k) + 1);
-  if (q1 < 0) return false;
-  int q2 = body.indexOf('"', q1 + 1);
-  if (q2 < 0) return false;
-  String want = normalizeCode(body.substring(q1 + 1, q2));
-  String got = normalizeCode(entered);
-  if (want.length() < 6 || want.length() != got.length()) return false;
-  uint8_t d = 0;
-  for (size_t i = 0; i < want.length(); i++) d |= (uint8_t)(want[i] ^ got[i]);
-  return d == 0;
+inline bool saveSecrets(const Secrets& s) {
+  if (!validForSave(s)) return false;
+  Record r;
+  memset(&r, 0, sizeof(r));
+  r.magic = kMagic;
+  r.wifiMode = s.wifiMode;
+  r.apHidden = s.apHidden ? 1 : 0;
+  strncpy(r.apSsid, s.apSsid.c_str(), 32);
+  strncpy(r.apPass, s.apPass.c_str(), 64);
+  strncpy(r.staSsid, s.staSsid.c_str(), 32);
+  strncpy(r.staPass, s.staPass.c_str(), 64);
+  strncpy(r.token, s.token.c_str(), 64);
+  r.crc = crc32(reinterpret_cast<const uint8_t*>(&r), offsetof(Record, crc));
+  EEPROM.begin(sizeof(Record));
+  EEPROM.put(0, r);
+  if (!EEPROM.commit()) return false;
+  return loadSecrets();
 }
 
-inline bool codeMatches(const String& entered) {
-#ifdef MB_DEMO
-  return normalizeCode(entered) == kDemoCode;
-#else
-  return codeMatchesFile(entered);
-#endif
+// Factory reset: clear the record; after the reboot the device is a factory box again
+// and can only be reached through the OTG provisioning protocol.
+inline void wipe() {
+  Record r;
+  memset(&r, 0, sizeof(r));
+  EEPROM.begin(sizeof(Record));
+  EEPROM.put(0, r);
+  EEPROM.commit();
+  ready = false;
+  cur = Secrets();
+}
+
+inline const char* modeName(uint8_t m) {
+  switch (m) {
+    case MODE_AP: return "ap";
+    case MODE_STA: return "sta";
+    default: return "auto";
+  }
+}
+
+inline bool modeFromName(const char* n, uint8_t& out) {
+  if (!strcmp(n, "auto")) { out = MODE_AUTO; return true; }
+  if (!strcmp(n, "ap")) { out = MODE_AP; return true; }
+  if (!strcmp(n, "sta")) { out = MODE_STA; return true; }
+  return false;
 }
 
 }  // namespace prov
@@ -3848,6 +4242,7 @@ inline bool codeMatches(const String& entered) {
 #include <math.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
 #include <LittleFS.h>
 #include <Updater.h>
 #include <ArduinoJson.h>
@@ -3871,6 +4266,7 @@ void (*FlashJob::hook)() = nullptr;
 bool (*FlashJob::batteryHook)() = nullptr;
 
 static bool ecuConnected = false;
+static bool mdnsUp = false;  // mDNS "motorboy-<id>.local" advertised once the STA link is up
 
 // Demo build (-D MB_DEMO): see demoPoll() and the MB_DEMO blocks below.
 static const char* const DEMO_MSG = "โหมดจำลอง (DEMO): ไม่รองรับการอ่าน/เขียน ECU จริง";
@@ -4008,12 +4404,22 @@ static void handleStatic() {
 
 // ------------------------------------------------------------------ API
 static void apiStatus() {
-  DynamicJsonDocument d(1024);
-  d["ver"] = MOTORBOY_VERSION;
+  DynamicJsonDocument d(1536);
+  d["ver"] = cfg::versionString();
   d["demo"] = demoBuild();
   d["uptime"] = millis() / 1000;
   d["heap"] = ESP.getFreeHeap();
   d["now"] = millis();
+  JsonObject w = d.createNestedObject("wifi");
+  w["mode"] = prov::modeName(prov::cur.wifiMode);
+  JsonObject wAp = w.createNestedObject("ap");
+  wAp["ssid"] = prov::cur.apSsid;
+  wAp["hidden"] = prov::cur.apHidden;
+  wAp["ip"] = WiFi.softAPIP().toString();
+  JsonObject wSta = w.createNestedObject("sta");
+  wSta["ssid"] = prov::cur.staSsid;
+  wSta["connected"] = WiFi.status() == WL_CONNECTED;
+  wSta["ip"] = WiFi.localIP().toString();
   JsonObject l = d.createNestedObject("link");
   l["ecu"] = ecuConnected;
   l["rtt"] = kline.stats.lastRtt;
@@ -4177,6 +4583,7 @@ static void apiAbort() {
 }
 
 static void apiDownload() {
+  if (job.busy()) return sendErr(409, "กำลังทำงานแฟลชอยู่");  // file is being written mid-job
   String w = server.arg("f");
   const char* p = w == "dump" ? cfg::F_DUMP : (w == "backup" ? cfg::F_BACKUP : (w == "upload" ? cfg::F_UPLOAD : nullptr));
   if (!p) return sendErr(400, "ไม่รู้จักไฟล์");
@@ -4341,61 +4748,231 @@ static void livePoll() {
   }
 }
 
-// ------------------------------------------------------------------ setup / loop
-// Before setup: open, visible "MB-SETUP" AP (only /api/setup works). After setup: hidden AP
-// with the per-device SSID and password.
+// ------------------------------------------------------------------ OTG provisioning / service
+// UART0 stays on the USB pins until the K-Line transport takes it over (Serial.swap()).
+// A factory device (nothing in EEPROM) waits here forever: first-time setup is ONLY possible
+// through the USB port from the app (OTG). A provisioned device opens a short service window
+// at every boot so the app can reconfigure Wi-Fi or factory-reset with the current token.
+// Protocol: one JSON per line, see PROVISIONING_OTG.md at the repo root.
+static String otgBuf;
+
+static void otgSendDoc(JsonDocument& d) {
+  String s;
+  serializeJson(d, s);
+  Serial.print(s);
+  Serial.print('\n');
+  Serial.flush();
+}
+
+static void otgErr(const char* msg) {
+  StaticJsonDocument<160> d;
+  d["ok"] = false;
+  d["error"] = msg;
+  otgSendDoc(d);
+}
+
+static void otgEvt(const char* evt) {
+  StaticJsonDocument<192> d;
+  d["evt"] = evt;
+  d["proto"] = cfg::OTG_PROTO;
+  d["ver"] = cfg::versionString();
+  d["state"] = prov::ready ? "provisioned" : "unprovisioned";
+  otgSendDoc(d);
+}
+
+// true when a complete line is available in `line`
+static bool otgPollLine(String& line) {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      line = otgBuf;
+      otgBuf = "";
+      line.trim();
+      if (line.length()) return true;
+      continue;
+    }
+    if (otgBuf.length() < 600) otgBuf += c;
+  }
+  return false;
+}
+
+static void otgFillStatus(StaticJsonDocument<768>& d) {
+  d["ok"] = true;
+  d["proto"] = cfg::OTG_PROTO;
+  d["ver"] = cfg::versionString();
+  d["state"] = prov::ready ? "provisioned" : "unprovisioned";
+  d["mode"] = prov::modeName(prov::cur.wifiMode);
+  JsonObject ap = d.createNestedObject("ap");
+  ap["ssid"] = prov::cur.apSsid;
+  ap["hidden"] = prov::cur.apHidden;
+  ap["ip"] = "192.168.4.1";
+  JsonObject st = d.createNestedObject("sta");
+  st["ssid"] = prov::cur.staSsid;
+}
+
+static void otgHandleLine(const String& line) {
+  StaticJsonDocument<768> in;
+  if (deserializeJson(in, line) != DeserializationError::Ok) return otgErr("JSON ไม่ถูกต้อง");
+  const char* cmd = in["cmd"] | "";
+
+  if (!strcmp(cmd, "otg") || !strcmp(cmd, "ping") || !strcmp(cmd, "status")) {
+    StaticJsonDocument<768> d;
+    otgFillStatus(d);
+    if (strcmp(cmd, "status") != 0) d["evt"] = "otg";
+    otgSendDoc(d);
+    return;
+  }
+
+  if (!strcmp(cmd, "scan")) {
+    // the box searches for the user's Wi-Fi: the app shows the list to pick from
+    WiFi.mode(WIFI_STA);
+    WiFi.scanNetworks(true, true);
+    uint32_t t0 = millis();
+    int32_t n = WiFi.scanComplete();
+    while (n == WIFI_SCAN_RUNNING && millis() - t0 < cfg::SCAN_TIMEOUT_MS) {
+      delay(10);
+      n = WiFi.scanComplete();
+    }
+    WiFi.scanDelete();
+    if (n < 0) return otgErr("สแกน Wi-Fi ไม่สำเร็จ");
+    DynamicJsonDocument d(2048);
+    d["ok"] = true;
+    JsonArray arr = d.createNestedArray("networks");
+    for (int32_t i = 0; i < n && i < (int32_t)cfg::SCAN_MAX; i++) {
+      JsonObject net = arr.createNestedObject();
+      net["ssid"] = WiFi.SSID((uint8_t)i);
+      net["rssi"] = WiFi.RSSI((uint8_t)i);
+      net["ch"] = WiFi.channel((uint8_t)i);
+      net["auth"] = WiFi.encryptionType((uint8_t)i) != ENC_TYPE_NONE;
+    }
+    otgSendDoc(d);
+    return;
+  }
+
+  if (!strcmp(cmd, "provision")) {
+    if (prov::ready) {
+      // the box already belongs to someone: changing Wi-Fi needs the current app token
+      String tok = in["token"] | "";
+      if (!tokenEquals(tok)) return otgErr("token ไม่ถูกต้อง (ต้องใช้ token ปัจจุบันเพื่อแก้การตั้งค่า)");
+    }
+    JsonObject wf = in["wifi"];
+    prov::Secrets s;
+    if (prov::ready) s = prov::cur;  // keep everything the request does not override
+    uint8_t modeEnum = prov::ready ? (uint8_t)prov::cur.wifiMode : (uint8_t)prov::MODE_AUTO;
+    if (wf["mode"].is<const char*>() && !prov::modeFromName(wf["mode"] | "", modeEnum))
+      return otgErr("โหมด Wi-Fi ไม่ถูกต้อง (auto / ap / sta)");
+    s.wifiMode = modeEnum;
+    const char* apS = wf["ap_ssid"] | "";
+    const char* apP = wf["ap_pass"] | "";
+    if (strlen(apS)) s.apSsid = apS;
+    if (strlen(apP)) s.apPass = apP;
+    if (s.apSsid.length() == 0) s.apSsid = "MB-" + prov::randomHex(8);
+    if (s.apPass.length() == 0) s.apPass = prov::randomPass(16);
+    s.apHidden = wf["hidden"] | cfg::AP_HIDDEN_DEFAULT;
+    const char* stS = wf["sta_ssid"] | "";
+    const char* stP = wf["sta_pass"] | "";
+    if (strlen(stS)) s.staSsid = stS;
+    if (strlen(stP)) s.staPass = stP;
+    if (s.wifiMode == prov::MODE_AP) { s.staSsid = ""; s.staPass = ""; }  // AP-only: drop the STA config
+    if (s.wifiMode == prov::MODE_STA && s.staSsid.length() == 0)
+      return otgErr("ต้องระบุชื่อ Wi-Fi ที่จะให้กล่องเชื่อม (sta_ssid)");
+    if (!prov::ready) s.token = prov::randomHex(32);
+    if (!prov::saveSecrets(s)) return otgErr("ค่า Wi-Fi ไม่ถูกต้อง หรือบันทึกไม่สำเร็จ");
+    StaticJsonDocument<768> d;
+    otgFillStatus(d);
+    d["ap"]["pass"] = prov::cur.apPass;  // the app must store it: the AP password may be auto-generated
+    d["token"] = prov::cur.token;
+    d["reboot"] = true;
+    otgSendDoc(d);
+    delay(100);
+    ESP.restart();
+    return;
+  }
+
+  if (!strcmp(cmd, "factory_reset")) {
+    if (prov::ready) {
+      String tok = in["token"] | "";
+      if (!tokenEquals(tok)) return otgErr("token ไม่ถูกต้อง (การรีเซ็ตกล่องที่ตั้งค่าแล้วต้องใช้ token ปัจจุบัน)");
+    }
+    prov::wipe();
+    StaticJsonDocument<128> d;
+    d["ok"] = true;
+    d["reboot"] = true;
+    otgSendDoc(d);
+    delay(100);
+    ESP.restart();
+    return;
+  }
+
+  if (!strcmp(cmd, "exit")) {  // leave the service window and boot normally
+    StaticJsonDocument<128> d;
+    d["ok"] = true;
+    d["reboot"] = true;
+    otgSendDoc(d);
+    delay(100);
+    ESP.restart();
+    return;
+  }
+
+  otgErr("ไม่รู้จักคำสั่ง");
+}
+
+// Service loop. A factory device waits forever (it cannot do anything else yet); a provisioned
+// device returns after cfg::OTG_WINDOW_MS so normal boot can continue.
+static void otgService() {
+  otgBuf = "";
+  String line;
+  const bool waitForever = !prov::ready;
+  const uint32_t t0 = millis();
+  uint32_t lastEvt = 0;
+  for (;;) {
+    if (otgPollLine(line)) {  // provision / factory_reset / exit restart the device inside
+      otgHandleLine(line);
+      continue;
+    }
+    const uint32_t now = millis();
+    if (now - lastEvt >= 1000) { otgEvt("otg-ready"); lastEvt = now; }  // app may open the port late (most boards auto-reset on open)
+    if (!waitForever && now - t0 >= cfg::OTG_WINDOW_MS) return;  // nobody came: boot normally
+    yield();
+  }
+}
+
+// ------------------------------------------------------------------ Wi-Fi bring-up
+// Wi-Fi role chosen at OTG provisioning time:
+//   auto (default) = own AP + join the user's Wi-Fi (AP+STA): the app can always reach the box
+//                    over its own AP, while the box is ALSO reachable on the home network.
+//   ap             = own AP only (ตัวส่ง)
+//   sta            = join the user's Wi-Fi only (ตัวรับ)
 static void setupWifi() {
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP);
-  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-  if (prov::ready) {
-    WiFi.softAP(prov::cur.ssid.c_str(), prov::cur.pass.c_str(), cfg::WIFI_CHANNEL, cfg::WIFI_HIDDEN, cfg::WIFI_MAX_CLIENTS);
-  } else {
-    WiFi.softAP(prov::kSetupSsid, nullptr, cfg::WIFI_CHANNEL, false, cfg::WIFI_MAX_CLIENTS);
+  WiFi.setAutoReconnect(true);
+  const bool wantSta = prov::ready && prov::cur.wifiMode != prov::MODE_AP && prov::cur.staSsid.length() > 0;
+  const bool wantAp = prov::ready && prov::cur.wifiMode != prov::MODE_STA;
+  if (wantSta && wantAp) WiFi.mode(WIFI_AP_STA);
+  else if (wantSta) WiFi.mode(WIFI_STA);
+  else WiFi.mode(WIFI_AP);
+  if (wantAp) {
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+    WiFi.softAP(prov::cur.apSsid.c_str(), prov::cur.apPass.c_str(), cfg::WIFI_CHANNEL, prov::cur.apHidden, cfg::WIFI_MAX_CLIENTS);
   }
-}
-
-// ------------------------------------------------------------------ first-time setup (no token yet)
-static uint8_t setupFails = 0;  // wrong codes since boot; 5 wrong codes lock setup until restart
-
-static void apiSetupStatus() {
-  DynamicJsonDocument d(128);
-  d["provisioned"] = prov::ready;
-  d["setupPending"] = prov::setupPending();
-  sendJson(d);
-}
-
-static void apiSetup() {
-  if (prov::ready) return sendErr(409, "เครื่องถูกตั้งค่าแล้ว");
-  if (!prov::setupPending()) return sendErr(409, "ไม่มีรายการตั้งค่าที่รอดำเนินการ");
-  if (setupFails >= 5) return sendErr(429, "ใส่รหัสผิดเกินกำหนด รีสตาร์ทกล่องแล้วลองใหม่");
-  StaticJsonDocument<256> in;
-  if (deserializeJson(in, server.arg("plain")) || !in.containsKey("code")) return sendErr(400, "ข้อมูลไม่ถูกต้อง");
-  String code = in["code"].as<String>();
-  if (!prov::codeMatches(code)) {
-    setupFails++;
-    return sendErr(403, "รหัสตั้งค่าไม่ถูกต้อง");
-  }
-  prov::Secrets s = prov::generate();
-  if (!prov::saveSecrets(s)) return sendErr(500, "บันทึกค่าไม่สำเร็จ");
-  LittleFS.remove(prov::kSetupFile);
-  DynamicJsonDocument d(384);
-  d["ok"] = true;
-  d["ssid"] = s.ssid;
-  d["pass"] = s.pass;
-  d["token"] = s.token;
-  sendJson(d);
-  rebootAt = millis() + 900;  // restart so the AP comes up with the new secrets
+  if (wantSta) WiFi.begin(prov::cur.staSsid.c_str(), prov::cur.staPass.c_str());
 }
 
 void setup() {
   Serial1.begin(115200);  // debug on GPIO2 (UART0 is used by K-Line)
-  Serial1.printf("\nMotorBoy ECU %s\n", MOTORBOY_VERSION);
+  Serial1.printf("\nMotorBoy ECU %s\n", cfg::versionString());
+  prov::loadSecrets();
+  // First-time setup and service/reset happen over the USB port (OTG from the app).
+  // UART0 is still on the USB pins here; kline.begin() below re-begins it at 10400 bps
+  // and swaps it to the K-Line pins, which ends USB communication until the next reboot.
+  Serial.begin(cfg::OTG_BAUD);
+  otgService();  // returns only when the window expired on a provisioned device
+  Serial.end();
   if (!LittleFS.begin()) {
     LittleFS.format();
     LittleFS.begin();
   }
-  prov::loadSecrets();
   liveData.load();
   setupWifi();
   kline.begin();
@@ -4403,8 +4980,6 @@ void setup() {
   FlashJob::batteryHook = jobBatteryOk;
 
   server.collectHeaders("X-MotorBoy-App");
-  server.on("/api/setup/status", HTTP_GET, apiSetupStatus);  // no token: needed before setup
-  server.on("/api/setup", HTTP_POST, apiSetup);
 
   route("/api/status", HTTP_GET, apiStatus);
   route("/api/live", HTTP_GET, apiLive);
@@ -4429,6 +5004,16 @@ void loop() {
   server.handleClient();
   job.step();
   if (!job.busy()) livePoll();
+  // Auto-detect: once the box has joined the user's Wi-Fi, advertise it there too
+  // (the app finds "motorboy-<id>.local"; the box's own AP needs no discovery).
+  if (!mdnsUp && prov::ready && prov::cur.wifiMode != prov::MODE_AP &&
+      prov::cur.staSsid.length() > 0 && WiFi.status() == WL_CONNECTED) {
+    String host = prov::cur.apSsid;
+    host = host.startsWith("MB-") ? "motorboy-" + host.substring(3) : "motorboy";
+    mdnsUp = MDNS.begin(host.c_str());
+    if (mdnsUp) MDNS.addService("http", "tcp", 80);
+  }
+  if (mdnsUp) MDNS.update();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) {
     delay(50);
     ESP.restart();
@@ -5581,30 +6166,22 @@ def log(msg):
     print("[motorboy] " + msg, flush=True)
 
 
-def rand_string(n, alphabet):
-    return "".join(secrets.choice(alphabet) for _ in range(n))
-
-
 def load_or_create_build(pkg_dir, args):
-    """Per-build values. Only the one-time setup code and the OTA URL: no Wi-Fi secret or token."""
+    """Per-build values. Only the OTA manifest URL: no Wi-Fi secret or token."""
     info_path = os.path.join(pkg_dir, "BUILD_INFO.json")
     saved = {}
     if os.path.isfile(info_path) and not args.new_secrets:
         try:
             with open(info_path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            log("re-using setup code from existing BUILD_INFO.json")
+            log("re-using OTA URL from existing BUILD_INFO.json")
         except (OSError, ValueError):
             saved = {}
-    code = saved.get("SETUP_CODE") or ("%s-%s" % (rand_string(4, SETUP_ALPHABET), rand_string(4, SETUP_ALPHABET)))
-    if not re.fullmatch(r"[A-Z2-9]{4}-[A-Z2-9]{4}", code):
-        raise SystemExit("saved SETUP_CODE is malformed; re-run with --new-secrets")
     ota = (args.ota_url if args.ota_url is not None else saved.get("OTA_URL", "")).strip()
     # the value is written into gradle.properties and Kotlin source: no quotes, spaces or backslashes
     if not re.fullmatch(r"|https://[^\s\"'\\]+", ota):
         raise SystemExit("--ota-url must be an https:// URL without spaces, quotes or backslashes")
     return {
-        "SETUP_CODE": code,
         "OTA_URL": ota,
         "VERSION": VERSION,
     }
@@ -5627,13 +6204,6 @@ def write_tree(pkg_dir, ctx):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(render(content, ctx))
         written.append(rel)
-    # one-time setup file for LittleFS (per box; deleted by the firmware after setup)
-    setup_rel = "ESP8266_Firmware/data/setup.json"
-    path = os.path.join(pkg_dir, *setup_rel.split("/"))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump({"code": ctx["SETUP_CODE"]}, f)
-    written.append(setup_rel)
     return written
 
 
@@ -5643,10 +6213,10 @@ def write_build_info(pkg_dir, ctx):
     txt = (
         "MotorBoy ECU Ecosystem V%(VERSION)s  (generated %(when)s)\n"
         "----------------------------------------------------------\n"
-        "SETUP CODE  : %(SETUP_CODE)s   (print on the box; one-time, used by the app on first run)\n"
         "OTA manifest: %(OTA)s\n\n"
-        "Wi-Fi name, password and app token are created by the ECU itself at setup.\n"
-        "KEEP THIS FILE PRIVATE: anyone with the setup code can claim the box before its owner.\n"
+        "First-time setup: connect the box to the phone with an OTG cable and run the\n"
+        "MotorBoy app (see PROVISIONING_OTG.md). The box generates its own Wi-Fi name,\n"
+        "password and app token during setup - nothing secret is written at build time.\n"
     ) % dict(ctx, when=datetime.now().strftime("%Y-%m-%d %H:%M"), OTA=ctx["OTA_URL"] or "(disabled)")
     with open(os.path.join(pkg_dir, "BUILD_INFO.txt"), "w", encoding="utf-8") as f:
         f.write(txt)
@@ -5655,7 +6225,7 @@ def write_build_info(pkg_dir, ctx):
 def self_check(pkg_dir):
     """Static sanity checks on the generated tree."""
     problems = []
-    for rel in list(FILES) + ["ESP8266_Firmware/data/setup.json"]:
+    for rel in list(FILES):
         if not os.path.isfile(os.path.join(pkg_dir, *rel.split("/"))):
             problems.append("missing " + rel)
     if os.path.exists(os.path.join(pkg_dir, "ESP8266_Firmware", "include", "secrets.h")):
@@ -5777,7 +6347,7 @@ def main():
     ap = argparse.ArgumentParser(description="MotorBoy ECU Ecosystem V%s builder" % VERSION)
     ap.add_argument("--out", default="motorboy_out", help="output directory (default: motorboy_out)")
     ap.add_argument("--ota-url", default=None, help="manifest.json URL for internet OTA download (default: disabled)")
-    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json and generate a new setup code")
+    ap.add_argument("--new-secrets", action="store_true", help="ignore saved BUILD_INFO.json (kept for compatibility; no secret is generated at build time)")
     ap.add_argument("--no-zip", action="store_true", help="do not create the .zip")
     ap.add_argument("--build", action="store_true", help="build firmware, LittleFS image and APK")
     ap.add_argument("--upload", action="store_true", help="upload firmware + LittleFS to the ESP8266 via USB")
@@ -5810,7 +6380,6 @@ def main():
     if args.upload:
         upload_all(pkg_dir, args.port)
 
-    log("SETUP CODE for the box: %s   (also in BUILD_INFO.txt)" % ctx["SETUP_CODE"])
     log("done.")
 
 

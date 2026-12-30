@@ -93,6 +93,26 @@ class UsbOtgManager(context: Context) {
         return true
     }
 
+    fun deviceByName(name: String): UsbDevice? =
+        usbManager?.deviceList?.values?.firstOrNull { it.deviceName == name }
+
+    fun hasPermissionFor(device: UsbDevice): Boolean = usbManager?.hasPermission(device) == true
+
+    /** Ask the system for permission to use one specific USB device (grants asynchronously). */
+    fun requestPermissionFor(device: UsbDevice): Boolean {
+        val mgr = usbManager ?: return false
+        if (mgr.hasPermission(device)) return true
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(ctx.packageName)
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pi = PendingIntent.getBroadcast(ctx, device.deviceName.hashCode(), intent, flags)
+        mgr.requestPermission(device, pi)
+        return false
+    }
+
     fun release() {
         if (registered) {
             runCatching { ctx.unregisterReceiver(usbReceiver) }

@@ -16,12 +16,12 @@ if [[ "${1:-}" == "--orig" ]]; then
   done
   INC="$OUT/inc"; DEFS=""
 else
-  DEFS="-DHAS_H2"
+  DEFS="-DHAS_H2 -DHAS_PROV_V2"
 fi
 g++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall \
   -Wno-unused-function -I"$HERE/mock" -I"$INC" $DEFS -DMOTORBOY_VERSION='"test"' \
   "$HERE/test.cpp" -o "$OUT/t"
 fail=0
-for s in A B C D E F; do "$OUT/t" "$s" || fail=1; done
+for s in A B C D E F G H; do "$OUT/t" "$s" || fail=1; done
 rm -rf "$OUT"
 exit $fail

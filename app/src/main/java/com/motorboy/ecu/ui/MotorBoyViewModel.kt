@@ -17,6 +17,7 @@ import com.motorboy.ecu.hardware.EcuHttpException
 import com.motorboy.ecu.hardware.EcuNetwork
 import com.motorboy.ecu.hardware.HapticEngine
 import com.motorboy.ecu.hardware.OtaManager
+import com.motorboy.ecu.hardware.OtgSerialClient
 import com.motorboy.ecu.hardware.UsbOtgManager
 import com.motorboy.ecu.hardware.WifiConnector
 import com.motorboy.ecu.model.AppMode
@@ -32,7 +33,11 @@ import com.motorboy.ecu.model.EcuJobInfo
 import com.motorboy.ecu.model.EcuStatus
 import com.motorboy.ecu.model.HealthCheckItem
 import com.motorboy.ecu.model.HotspotStatus
+import com.motorboy.ecu.model.Credentials
 import com.motorboy.ecu.model.LinkVisualState
+import com.motorboy.ecu.model.OtgBoxStatus
+import com.motorboy.ecu.model.OtgNetwork
+import com.motorboy.ecu.model.UsbOtgDeviceInfo
 import com.motorboy.ecu.model.LiveMapChannel
 import com.motorboy.ecu.model.LiveTelemetry
 import com.motorboy.ecu.model.OtaInfo
@@ -41,6 +46,8 @@ import com.motorboy.ecu.model.TelemetryConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import org.json.JSONObject
+import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -66,8 +73,10 @@ data class MotorBoyUiState(
     val savedSsid: String = "",
     val wifiState: WifiConnector.State? = null,
     val wifiDetail: String = "",
-    val setupBusy: Boolean = false,
-    val setupMessage: String = "กรอกรหัสที่พิมพ์ไว้บนกล่อง ECU (เช่น ABCD-EFGH หรือ DEMO2026)",
+    val otgBusy: Boolean = false,
+    val otgMessage: String = "เสียบสาย OTG จากโทรศัพท์เข้ากล่อง ECU แล้วเลือกอุปกรณ์ USB ด้านล่างเพื่อเริ่มตั้งค่า",
+    val otgBox: OtgBoxStatus? = null,
+    val otgNetworks: List<OtgNetwork> = emptyList(),
     val status: EcuStatus = EcuStatus(),
     val live: LiveTelemetry = LiveTelemetry(),
     val linkVisual: LinkVisualState = LinkVisualState.IDLE,
@@ -132,7 +141,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
     val haptics = HapticEngine(ctx)
 
     private var wifiConnector: WifiConnector? = null
-    private var setupConnector: WifiConnector? = null
+    private var otgClient: OtgSerialClient? = null
     private var toastJob: Job? = null
     private var scanJob: Job? = null
 
@@ -805,67 +814,156 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun provisionFirstTime(rawCode: String) {
-        val code = rawCode.trim()
-        if (code.length < 6) {
-            _uiState.update { it.copy(setupMessage = "รหัสสั้นเกินไป (ต้อง ≥ 6 ตัวอักษร)") }
+    // ---------------- OTG first-time setup (protocol: PROVISIONING_OTG.md, proto 1) ----------------
+
+    fun otgProbe(info: UsbOtgDeviceInfo) {
+        if (_uiState.value.otgBusy) return
+        val dev = usbOtgManager.deviceByName(info.deviceName)
+        if (dev == null) {
+            usbOtgManager.refresh()
+            showToast("ไม่พบอุปกรณ์ USB ที่เลือกไว้ ลองรีเฟรชอีกครั้ง")
             return
         }
-        if (_uiState.value.setupBusy) return
-        _uiState.update {
-            it.copy(setupBusy = true, setupMessage = "กำลังเชื่อม Wi-Fi ชั่วคราว MB-SETUP…")
+        if (!usbOtgManager.hasPermissionFor(dev)) {
+            usbOtgManager.requestPermissionFor(dev)
+            showToast("รอสิทธิ์ USB… อนุญาตแล้วกด 'ตรวจกล่อง' อีกครั้ง")
+            return
         }
-        setupConnector?.disconnect()
-        val setupNet = WifiConnector(ctx, "MB-SETUP", "", hidden = false)
-        setupConnector = setupNet
-        setupNet.connect { st, detail ->
-            when (st) {
-                WifiConnector.State.CONNECTING -> Unit
-                WifiConnector.State.CONNECTED -> {
-                    if (_uiState.value.setupBusy) {
-                        viewModelScope.launch {
-                            try {
-                                val creds = apiClient.provisionSetup(code)
-                                CredentialStore.save(ctx, creds)
-                                CredentialStore.savePreferredMode(ctx, AppMode.HARDWARE)
-                                EcuNetwork.token = creds.token
-                                setupNet.disconnect()
-                                _uiState.update {
-                                    it.copy(
-                                        setupBusy = false,
-                                        hasCredentials = true,
-                                        savedSsid = creds.ssid,
-                                        mode = AppMode.HARDWARE,
-                                        setupMessage = "ตั้งค่าสำเร็จ กำลังสลับเชื่อม Wi-Fi กล่อง…"
-                                    )
-                                }
-                                showToast("ตั้งค่ากล่องสำเร็จ")
-                                delay(1200)
-                                connectHardwareWifi()
-                            } catch (e: Exception) {
-                                setupNet.disconnect()
-                                _uiState.update {
-                                    it.copy(
-                                        setupBusy = false,
-                                        setupMessage = "ตั้งค่าไม่สำเร็จ: ${e.message}"
-                                    )
-                                }
-                            }
-                        }
-                    }
+        _uiState.update {
+            it.copy(
+                otgBusy = true,
+                otgBox = null,
+                otgNetworks = emptyList(),
+                otgMessage = "กำลังเชื่อมกล่องผ่าน OTG… (บอร์ดส่วนใหญ่จะรีเซ็ตตัวเองเมื่อเปิดพอร์ต)"
+            )
+        }
+        viewModelScope.launch {
+            try {
+                otgCloseQuiet()
+                val client = OtgSerialClient(ctx, dev)
+                otgClient = client
+                val st = client.handshake()
+                _uiState.update {
+                    it.copy(
+                        otgBusy = false,
+                        otgBox = st,
+                        otgMessage = if (st.provisioned)
+                            "กล่องตั้งค่าแล้ว · เวอร์ชัน ${st.version} · โหมด ${st.mode} · AP ${st.apSsid} — แก้ค่าได้ด้านล่าง (ใช้ token ปัจจุบัน)"
+                        else
+                            "กล่องยังไม่ถูกตั้งค่า · เวอร์ชัน ${st.version} — เลือก Wi-Fi แล้วตั้งค่าได้เลย"
+                    )
                 }
-                WifiConnector.State.LOST, WifiConnector.State.FAILED -> {
-                    if (_uiState.value.setupBusy) {
-                        _uiState.update {
-                            it.copy(
-                                setupBusy = false,
-                                setupMessage = "เชื่อมต่อ MB-SETUP ไม่ได้ ($detail)"
-                            )
-                        }
-                    }
-                }
+            } catch (e: Exception) {
+                otgCloseQuiet()
+                _uiState.update { it.copy(otgBusy = false, otgMessage = "เชื่อมกล่องผ่าน OTG ไม่สำเร็จ: ${e.message}") }
             }
         }
+    }
+
+    fun otgScan() {
+        val client = otgClient ?: run { showToast("ตรวจกล่องผ่าน OTG ก่อน"); return }
+        if (_uiState.value.otgBusy) return
+        _uiState.update { it.copy(otgBusy = true, otgMessage = "กล่องกำลังสแกน Wi-Fi…") }
+        viewModelScope.launch {
+            try {
+                val nets = client.scan()
+                _uiState.update {
+                    it.copy(
+                        otgBusy = false,
+                        otgNetworks = nets,
+                        otgMessage = "พบ ${nets.size} เครือข่าย — แตะเลือกแล้วกรอกรหัสผ่าน"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(otgBusy = false, otgMessage = "สแกนไม่สำเร็จ: ${e.message}") }
+            }
+        }
+    }
+
+    fun otgProvision(mode: String, staSsid: String, staPass: String, tokenOverride: String = "") {
+        val client = otgClient ?: run { showToast("ตรวจกล่องผ่าน OTG ก่อน"); return }
+        if (_uiState.value.otgBusy) return
+        if (mode == "sta" && staSsid.isBlank()) {
+            showToast("โหมด sta ต้องระบุชื่อ Wi-Fi ที่กล่องจะเชื่อม")
+            return
+        }
+        val provisioned = _uiState.value.otgBox?.provisioned == true
+        _uiState.update { it.copy(otgBusy = true, otgMessage = "กำลังตั้งค่ากล่อง… (กล่องจะรีบูตเองหลังบันทึก)") }
+        viewModelScope.launch {
+            try {
+                val tok = tokenOverride.trim().ifBlank { EcuNetwork.token }
+                val resp = client.provision(mode, staSsid.trim(), staPass, if (provisioned) tok else null)
+                val ap = resp.optJSONObject("ap") ?: JSONObject()
+                val creds = Credentials(
+                    ssid = ap.optString("ssid"),
+                    pass = ap.optString("pass"),
+                    token = resp.optString("token")
+                )
+                if (creds.ssid.isBlank() || creds.pass.isBlank() || creds.token.isBlank())
+                    throw IOException("คำตอบจากกล่องไม่ครบ (ssid/pass/token)")
+                CredentialStore.save(ctx, creds)
+                CredentialStore.savePreferredMode(ctx, AppMode.HARDWARE)
+                EcuNetwork.token = creds.token
+                otgCloseQuiet()
+                _uiState.update {
+                    it.copy(
+                        otgBusy = false,
+                        otgBox = null,
+                        hasCredentials = true,
+                        savedSsid = creds.ssid,
+                        mode = AppMode.HARDWARE,
+                        otgMessage = "ตั้งค่ากล่องสำเร็จ — กล่องรีบูตแล้ว กำลังเชื่อม Wi-Fi ของกล่อง…"
+                    )
+                }
+                showToast("ตั้งค่ากล่องสำเร็จ")
+                delay(1500)
+                connectHardwareWifi()
+            } catch (e: Exception) {
+                _uiState.update { it.copy(otgBusy = false, otgMessage = "ตั้งค่าไม่สำเร็จ: ${e.message}") }
+            }
+        }
+    }
+
+    fun otgFactoryReset(token: String) {
+        val client = otgClient ?: run { showToast("ตรวจกล่องผ่าน OTG ก่อน"); return }
+        if (_uiState.value.otgBusy) return
+        _uiState.update { it.copy(otgBusy = true, otgMessage = "กำลังรีเซ็ตกล่องกลับค่าจากโรงงาน…") }
+        viewModelScope.launch {
+            try {
+                client.factoryReset(token.trim().ifBlank { EcuNetwork.token })
+                otgCloseQuiet()
+                CredentialStore.clear(ctx)
+                EcuNetwork.token = ""
+                _uiState.update {
+                    it.copy(
+                        otgBusy = false,
+                        otgBox = null,
+                        otgNetworks = emptyList(),
+                        hasCredentials = false,
+                        savedSsid = "",
+                        wifiState = null,
+                        otgMessage = "รีเซ็ตกล่องแล้ว กล่องกลับสู่ค่าจากโรงงาน — เสียบ OTG ค้างไว้แล้วตรวจกล่องอีกครั้งเพื่อตั้งค่าใหม่"
+                    )
+                }
+                showToast("รีเซ็ตกล่องสำเร็จ")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(otgBusy = false, otgMessage = "รีเซ็ตไม่สำเร็จ: ${e.message}") }
+            }
+        }
+    }
+
+    fun otgExit() {
+        val client = otgClient ?: return
+        viewModelScope.launch {
+            runCatching { client.exit() }
+            otgCloseQuiet()
+            _uiState.update { it.copy(otgBox = null, otgMessage = "ปล่อยกล่องบูตตามปกติแล้ว (ปิดหน้าต่าง OTG)") }
+        }
+    }
+
+    private fun otgCloseQuiet() {
+        otgClient?.let { runCatching { it.close() } }
+        otgClient = null
     }
 
     fun clearCredentials() {
@@ -877,7 +975,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
                 hasCredentials = false,
                 savedSsid = "",
                 wifiState = null,
-                setupMessage = "ลบการจับคู่เดิมแล้ว กรอกรหัสใหม่เพื่อตั้งค่ากล่อง"
+                otgMessage = "ลบการจับคู่เดิมแล้ว ตั้งค่ากล่องใหม่ผ่าน OTG ได้เลย"
             )
         }
         showToast("ล้างข้อมูลจับคู่กล่องแล้ว")
@@ -1014,7 +1112,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         wifiConnector?.disconnect()
-        setupConnector?.disconnect()
+        otgCloseQuiet()
         connectivityHub.release()
         usbOtgManager.release()
         super.onCleared()

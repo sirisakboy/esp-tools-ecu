@@ -18,9 +18,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,6 +47,7 @@ import com.motorboy.ecu.R
 import com.motorboy.ecu.model.AppMode
 import com.motorboy.ecu.model.DemoConfig
 import com.motorboy.ecu.model.DemoHeartbeatMode
+import com.motorboy.ecu.model.UsbOtgDeviceInfo
 import com.motorboy.ecu.ui.MotorBoyUiState
 import com.motorboy.ecu.ui.components.ConnectivityStatusCard
 import com.motorboy.ecu.ui.theme.JetBrainsMonoFamily
@@ -56,7 +59,11 @@ fun DeviceScreen(
     onSwitchMode: (AppMode) -> Unit,
     onUpdateDemoConfig: ((DemoConfig) -> DemoConfig) -> Unit,
     onConnectWifiWithPermissions: () -> Unit,
-    onProvisionWithPermissions: (String) -> Unit,
+    onProbeOtg: (UsbOtgDeviceInfo) -> Unit,
+    onOtgScan: () -> Unit,
+    onOtgProvision: (mode: String, staSsid: String, staPass: String, token: String) -> Unit,
+    onOtgFactoryReset: (token: String) -> Unit,
+    onOtgExit: () -> Unit,
     onClearCredentials: () -> Unit,
     onSaveOtaUrl: (String) -> Unit,
     onCheckOta: () -> Unit,
@@ -69,7 +76,11 @@ fun DeviceScreen(
     modifier: Modifier = Modifier
 ) {
     val scroll = rememberScrollState()
-    var setupCode by remember { mutableStateOf("") }
+    var otgMode by remember { mutableStateOf("auto") }
+    var otgSsid by remember { mutableStateOf("") }
+    var otgPass by remember { mutableStateOf("") }
+    var otgToken by remember { mutableStateOf("") }
+    var selectedUsb by remember { mutableStateOf<String?>(null) }
     var otaUrlInput by remember(state.otaInfo.manifestUrl) { mutableStateOf(state.otaInfo.manifestUrl) }
 
     val previewPainter = if (LocalInspectionMode.current) {
@@ -264,33 +275,179 @@ fun DeviceScreen(
                 }
             } else {
                 Text(
-                    text = state.setupMessage,
+                    text = state.otgMessage,
                     color = MbColors.Dim,
                     fontSize = 13.sp
                 )
                 Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = setupCode,
-                    onValueChange = { setupCode = it.uppercase() },
-                    label = { Text("รหัสตั้งค่าครั้งเดียว (เช่น ABCD-EFGH)") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MbColors.Cyan,
-                        unfocusedBorderColor = MbColors.Line,
-                        focusedTextColor = MbColors.Text,
-                        unfocusedTextColor = MbColors.Text
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("setup_code_input")
-                )
-                Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = { onProvisionWithPermissions(setupCode) },
-                    enabled = !state.setupBusy,
+                // 1) pick the USB serial adapter (phone = USB host, box = device)
+                val devices = state.connectivity.usbDevices
+                if (devices.isEmpty()) {
+                    Text(
+                        "ยังไม่พบอุปกรณ์ USB — เสียบสาย OTG ระหว่างโทรศัพท์กับกล่อง",
+                        color = MbColors.Dim,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    devices.forEach { d ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            RadioButton(
+                                selected = selectedUsb == d.deviceName,
+                                onClick = { selectedUsb = d.deviceName }
+                            )
+                            Text(
+                                text = d.label + if (d.hasPermission) "" else " (ยังไม่ได้รับสิทธิ์ USB)",
+                                color = if (selectedUsb == d.deviceName) MbColors.Cyan else MbColors.Text,
+                                fontSize = 12.sp,
+                                fontFamily = JetBrainsMonoFamily
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val picked = devices.firstOrNull { it.deviceName == selectedUsb } ?: devices.firstOrNull()
+                        picked?.let(onProbeOtg)
+                    },
+                    enabled = !state.otgBusy && devices.isNotEmpty(),
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MbColors.Violet),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("setup_provision_button")
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("otg_probe_button")
                 ) {
-                    Text(if (state.setupBusy) "กำลังตั้งค่ากล่อง…" else "ตั้งค่ากล่อง (MB-SETUP)")
+                    Text(if (state.otgBusy) "กำลังเชื่อมกล่อง…" else "ตรวจกล่องผ่าน OTG")
+                }
+
+                // 2) the box answered: show its state and the Wi-Fi form
+                state.otgBox?.let { box ->
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "กล่อง: ${if (box.provisioned) "ตั้งค่าแล้ว" else "ยังไม่ตั้งค่า"} · ${box.version} · โหมด ${box.mode} · AP ${box.apSsid}",
+                        color = MbColors.Cyan,
+                        fontSize = 12.sp,
+                        fontFamily = JetBrainsMonoFamily
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("auto", "ap", "sta").forEach { m ->
+                            FilterChip(
+                                selected = otgMode == m,
+                                onClick = { otgMode = m },
+                                label = { Text(m) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (otgMode != "ap") {
+                        OutlinedButton(
+                            onClick = onOtgScan,
+                            enabled = !state.otgBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("otg_scan_button")
+                        ) {
+                            Text("ค้นหา Wi-Fi จากกล่อง")
+                        }
+                        if (state.otgNetworks.isNotEmpty()) {
+                            state.otgNetworks.take(8).forEach { n ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            otgSsid = n.ssid
+                                            if (!n.auth) otgPass = ""
+                                        }
+                                ) {
+                                    Text(
+                                        text = "📶 ${n.ssid}  ${n.rssi} dBm${if (n.auth) "  🔒" else ""}",
+                                        color = MbColors.Text,
+                                        fontSize = 12.sp,
+                                        fontFamily = JetBrainsMonoFamily
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = otgSsid,
+                            onValueChange = { otgSsid = it },
+                            label = { Text("ชื่อ Wi-Fi ที่กล่องจะเชื่อม (sta)") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MbColors.Cyan,
+                                unfocusedBorderColor = MbColors.Line,
+                                focusedTextColor = MbColors.Text,
+                                unfocusedTextColor = MbColors.Text
+                            ),
+                            modifier = Modifier.fillMaxWidth().testTag("otg_ssid_input")
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = otgPass,
+                            onValueChange = { otgPass = it },
+                            label = { Text("รหัสผ่าน Wi-Fi นั้น") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MbColors.Cyan,
+                                unfocusedBorderColor = MbColors.Line,
+                                focusedTextColor = MbColors.Text,
+                                unfocusedTextColor = MbColors.Text
+                            ),
+                            modifier = Modifier.fillMaxWidth().testTag("otg_pass_input")
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = { onOtgProvision(otgMode, otgSsid, otgPass, otgToken) },
+                        enabled = !state.otgBusy && (otgMode == "ap" || otgSsid.isNotBlank()),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MbColors.Violet),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("otg_provision_button")
+                    ) {
+                        Text(if (state.otgBusy) "กำลังตั้งค่ากล่อง…" else "ตั้งค่ากล่อง (OTG)")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOtgExit,
+                        enabled = !state.otgBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("otg_exit_button")
+                    ) {
+                        Text("ปล่อยกล่องบูตตามปกติ")
+                    }
+                    if (box.provisioned) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "แก้ค่าใช้ token ที่เคยจับคู่ไว้อัตโนมัติ · รีเซ็ตจากโรงงาน (โทรศัพท์เครื่องใหม่) ต้องกรอก token เอง",
+                            color = MbColors.Dim,
+                            fontSize = 11.sp
+                        )
+                        OutlinedTextField(
+                            value = otgToken,
+                            onValueChange = { otgToken = it },
+                            label = { Text("token ปัจจุบันของกล่อง (สำหรับรีเซ็ตจากโรงงาน)") },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MbColors.Cyan,
+                                unfocusedBorderColor = MbColors.Line,
+                                focusedTextColor = MbColors.Text,
+                                unfocusedTextColor = MbColors.Text
+                            ),
+                            modifier = Modifier.fillMaxWidth().testTag("otg_token_input")
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { onOtgFactoryReset(otgToken) },
+                            enabled = !state.otgBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MbColors.Danger.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("otg_factory_reset_button")
+                        ) {
+                            Text("รีเซ็ตกล่องจากโรงงาน", color = MbColors.Danger)
+                        }
+                    }
                 }
             }
         }

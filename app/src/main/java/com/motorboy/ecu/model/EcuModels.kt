@@ -233,6 +233,25 @@ data class UsbOtgDeviceInfo(
     val hasPermission: Boolean
 )
 
+/** What the box says about itself over OTG (cmd "otg"/"status"). */
+data class OtgBoxStatus(
+    val provisioned: Boolean,
+    val mode: String,
+    val apSsid: String,
+    val apHidden: Boolean,
+    val staSsid: String,
+    val version: String,
+    val proto: Int
+)
+
+/** One Wi-Fi network found by the box (OTG cmd "scan"). */
+data class OtgNetwork(
+    val ssid: String,
+    val rssi: Int,
+    val channel: Int,
+    val auth: Boolean
+)
+
 sealed class HotspotStatus {
     data object Off : HotspotStatus()
     data object Starting : HotspotStatus()

@@ -8,9 +8,14 @@
 
 namespace cfg {
 
+// Building ecu_src directly (CI) leaves the builder's @@VERSION@@ placeholder unresolved;
+// report a clean version string instead of the literal placeholder.
+inline const char* versionString() {
+  return (MOTORBOY_VERSION[0] == '@') ? "0.0.0-dev" : MOTORBOY_VERSION;
+}
+
 // ---------- Wi-Fi ----------
-constexpr uint8_t  WIFI_CHANNEL   = 6;
-constexpr bool     WIFI_HIDDEN    = true;   // Hidden SSID
+constexpr uint8_t  WIFI_CHANNEL   = 6;   // channel of the box's own AP
 constexpr uint8_t  WIFI_MAX_CLIENTS = 2;
 
 // ---------- K-Line (Honda ISO 9141-2 style, 10400 bps, 8N1) ----------
@@ -57,6 +62,17 @@ constexpr uint32_t ERASE_TIMEOUT_MS = 45000;
 // ---------- Battery gates (ECU side, volts) ----------
 constexpr float BAT_READY_V = 12.1f;  // > ready
 constexpr float BAT_CRIT_V  = 11.5f;  // <= critical : flashing forbidden
+
+// ---------- First-time setup / service over USB (OTG from the app) ----------
+// UART0 stays on the USB pins after boot until the K-Line transport takes it over
+// (Serial.swap() in kline.h). The Android app talks a one-line-per-JSON protocol,
+// see PROVISIONING_OTG.md at the repo root.
+constexpr uint32_t OTG_BAUD       = 115200;  // USB serial speed while UART0 is on the USB pins
+constexpr uint16_t OTG_WINDOW_MS  = 5000;    // provisioned device: service window after boot
+constexpr uint8_t  OTG_PROTO      = 1;       // protocol version (app must match)
+constexpr bool     AP_HIDDEN_DEFAULT = true; // own AP hidden unless provisioning says otherwise
+constexpr uint8_t  SCAN_MAX          = 15;   // networks returned by {"cmd":"scan"}
+constexpr uint16_t SCAN_TIMEOUT_MS   = 6000;
 
 // ---------- Files ----------
 constexpr char F_UPLOAD[] = "/upload.bin";
