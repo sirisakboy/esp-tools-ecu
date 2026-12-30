@@ -200,28 +200,47 @@ class FlashJob {
     if (done < total) return;
     file_.close();
     if (kind == JobKind::Dump) {
-      if (!LittleFS.exists(cfg::F_BACKUP)) copyFile(cfg::F_DUMP, cfg::F_BACKUP);
+      if (!LittleFS.exists(cfg::F_BACKUP)) {
+        if (!copyFile(cfg::F_DUMP, cfg::F_BACKUP)) return fail("สำรอง /backup_orig.bin ไม่สำเร็จ (พื้นที่เต็ม?)");
+      }
+      if (!backupOk()) return fail("ไฟล์สำรองไม่ครบถ้วน อย่าใช้ Recovery จากไฟล์นี้ — ดูดใหม่ก่อนแฟลช");
       setMsg("ดูดไฟล์สำเร็จ");
       state = JobState::Done;
       phase = Phase::End;
       return;
     }
+    // The backup was just read straight from the ECU: verify it is complete BEFORE
+    // the erase phase - an incomplete backup plus a failed write would be unrecoverable.
+    if (kind == JobKind::Flash && !backupOk())
+      return fail("สำรองไฟล์เดิมไม่ครบ ยกเลิกก่อนลบ (ยังไม่ได้ลบ)");
     beginEnter();
   }
 
-  void copyFile(const char* from, const char* to) {
+  // Backup completeness gate: /backup_orig.bin must exist and match the flash size.
+  bool backupOk() {
+    File f = LittleFS.open(cfg::F_BACKUP, "r");
+    if (!f) return false;
+    bool ok = f.size() == total && total > 0;
+    f.close();
+    return ok;
+  }
+
+  bool copyFile(const char* from, const char* to) {
     File a = LittleFS.open(from, "r");
+    if (!a) return false;
     File b = LittleFS.open(to, "w");
-    if (!a || !b) { if (a) a.close(); if (b) b.close(); return; }
+    if (!b) { a.close(); return false; }
     uint8_t buf[256];
+    bool ok = true;
     while (a.available()) {
       size_t n = a.read(buf, sizeof(buf));
-      if (!n) break;
-      b.write(buf, n);
+      if (!n) { ok = false; break; }
+      if (b.write(buf, n) != n) { ok = false; break; }
       yield();
     }
     a.close();
     b.close();
+    return ok;
   }
 
   void beginEnter() {
