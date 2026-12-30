@@ -1,6 +1,7 @@
 package com.motorboy.ecu
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -20,9 +21,11 @@ class SecureWebViewClient(
         ByteArrayInputStream(body.toByteArray())
     )
 
+    private fun currentHost(): String = Uri.parse(Ecu.base).host ?: Ecu.host
+
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url
-        if (uri.host != Ecu.HOST) return reply(403, "Blocked", "blocked")
+        if (uri.host != currentHost()) return reply(403, "Blocked", "blocked")
         // Non-GET requests (fetch POST/upload) are not interceptable; the page JS adds the header itself.
         if (!request.method.equals("GET", ignoreCase = true)) return null
         return try {
@@ -44,7 +47,7 @@ class SecureWebViewClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-        request.url.host != Ecu.HOST
+        request.url.host != currentHost()
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onPage(true)
     override fun onPageFinished(view: WebView, url: String?) = onPage(false)
