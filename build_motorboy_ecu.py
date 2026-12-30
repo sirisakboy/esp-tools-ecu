@@ -622,6 +622,13 @@ object Ecu {
     @Volatile
     var token: String = ""
 
+    /**
+     * Wi-Fi network bound to this process (set by [WifiConnector]). All traffic to the box
+     * goes through it; null = the box AP is not joined right now.
+     */
+    @Volatile
+    var network: Network? = null
+
     /** Opens a connection to the ECU with the app secret header attached. */
     fun open(path: String, connectTimeout: Int = 6000, readTimeout: Int = 20000): HttpURLConnection {
         val url = URL(base + path)
