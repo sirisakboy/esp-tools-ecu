@@ -66,7 +66,7 @@ class EspOtgFlasher(context: Context, device: UsbDevice) : AutoCloseable {
         // the whole-image erase happens inside FLASH_BEGIN and can take tens of seconds
         checkCommand("ลบแฟลช/เริ่มเขียน", frame(CMD_FLASH_BEGIN, pack4(total, blocks, BLOCK_SIZE, offset), CHECKSUM_MAGIC), ERASE_TIMEOUT_MS)
         for (seq in 0 until blocks) {
-            val block = ByteArray(BLOCK_SIZE) { 0xFF }
+            val block = ByteArray(BLOCK_SIZE) { 0xFF.toByte() }
             val from = seq * BLOCK_SIZE
             System.arraycopy(image, from, block, 0, minOf(BLOCK_SIZE, image.size - from))
             var xor = CHECKSUM_MAGIC
@@ -134,7 +134,7 @@ class EspOtgFlasher(context: Context, device: UsbDevice) : AutoCloseable {
             when (b.toInt() and 0xFF) {
                 SLIP_END -> { out.write(SLIP_ESC); out.write(SLIP_ESC_END) }
                 SLIP_ESC -> { out.write(SLIP_ESC); out.write(SLIP_ESC_ESC) }
-                else -> out.write(b)
+                else -> out.write(b.toInt())
             }
         }
         out.write(SLIP_END)
