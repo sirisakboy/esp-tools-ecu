@@ -17,6 +17,7 @@ import com.motorboy.ecu.hardware.EcuHttpException
 import com.motorboy.ecu.hardware.EcuNetwork
 import com.motorboy.ecu.hardware.HapticEngine
 import com.motorboy.ecu.hardware.OtaManager
+import com.motorboy.ecu.hardware.EspOtgFlasher
 import com.motorboy.ecu.hardware.OtgSerialClient
 import com.motorboy.ecu.hardware.UsbOtgManager
 import com.motorboy.ecu.hardware.WifiConnector
@@ -36,6 +37,7 @@ import com.motorboy.ecu.model.HotspotStatus
 import com.motorboy.ecu.model.Credentials
 import com.motorboy.ecu.model.LinkVisualState
 import com.motorboy.ecu.model.OtgBoxStatus
+import com.motorboy.ecu.model.OtgFlashImage
 import com.motorboy.ecu.model.OtgNetwork
 import com.motorboy.ecu.model.UsbOtgDeviceInfo
 import com.motorboy.ecu.model.LiveMapChannel
@@ -47,7 +49,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,6 +83,10 @@ data class MotorBoyUiState(
     val otgMessage: String = "เสียบสาย OTG จากโทรศัพท์เข้ากล่อง ECU แล้วเลือกอุปกรณ์ USB ด้านล่างเพื่อเริ่มตั้งค่า",
     val otgBox: OtgBoxStatus? = null,
     val otgNetworks: List<OtgNetwork> = emptyList(),
+    val otgFlashBusy: Boolean = false,
+    val otgFlashPct: Int = 0,
+    val otgFlashMessage: String = "โหลดเฟิร์มแวร์เวอร์ชันจริงจาก GitHub แล้วแฟลชลงกล่องผ่าน OTG (ใช้กับบอร์ดเปล่า/เสีย/ลืมตั้งค่าได้)",
+    val otgFlashImage: OtgFlashImage? = null,
     val status: EcuStatus = EcuStatus(),
     val live: LiveTelemetry = LiveTelemetry(),
     val linkVisual: LinkVisualState = LinkVisualState.IDLE,
@@ -142,6 +152,8 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     private var wifiConnector: WifiConnector? = null
     private var otgClient: OtgSerialClient? = null
+    private var otgFlashBin: ByteArray? = null
+    private var otgLastDeviceName: String? = null
     private var toastJob: Job? = null
     private var scanJob: Job? = null
 
@@ -818,6 +830,7 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
 
     fun otgProbe(info: UsbOtgDeviceInfo) {
         if (_uiState.value.otgBusy) return
+        otgLastDeviceName = info.deviceName
         val dev = usbOtgManager.deviceByName(info.deviceName)
         if (dev == null) {
             usbOtgManager.refresh()
@@ -958,6 +971,122 @@ class MotorBoyViewModel(application: Application) : AndroidViewModel(application
             runCatching { client.exit() }
             otgCloseQuiet()
             _uiState.update { it.copy(otgBox = null, otgMessage = "ปล่อยกล่องบูตตามปกติแล้ว (ปิดหน้าต่าง OTG)") }
+        }
+    }
+
+    // ---------------- OTG direct flash (ESP8266 ROM bootloader, esptool-compatible) ----------------
+
+    /** Download the real firmware image from the OTA manifest (sha256 verified) into memory. */
+    fun otgDownloadRealFirmware() {
+        if (_uiState.value.otgFlashBusy) return
+        _uiState.update { it.copy(otgFlashBusy = true, otgFlashPct = 0, otgFlashMessage = "กำลังโหลด manifest เวอร์ชันจริง…") }
+        viewModelScope.launch {
+            try {
+                val image = withContext(Dispatchers.IO) {
+                    val manifestUrl = CredentialStore.loadOtaUrl(ctx)
+                    val root = JSONObject(URL(manifestUrl).readText())
+                    val ver = root.optString("version", "?")
+                    val fw = root.getJSONObject("firmware")
+                    val bytes = downloadBytes(fw.getString("url")) { p ->
+                        _uiState.update { it.copy(otgFlashPct = p, otgFlashMessage = "กำลังโหลด $ver … $p%") }
+                    }
+                    val sha = fw.optString("sha256", "")
+                    if (sha.isBlank()) throw IOException("manifest ไม่ระบุ sha256 — ปฏิเสธภาพนี้")
+                    val hex = MessageDigest.getInstance("SHA-256").digest(bytes)
+                        .joinToString("") { "%02x".format(it) }
+                    if (!hex.equals(sha.trim(), ignoreCase = true)) throw IOException("sha256 ไม่ตรง — ไฟล์เสียหายระหว่างโหลด")
+                    ver to bytes
+                }
+                otgFlashBin = image.second
+                _uiState.update {
+                    it.copy(
+                        otgFlashBusy = false,
+                        otgFlashPct = 100,
+                        otgFlashImage = OtgFlashImage(version = image.first, sizeBytes = image.second.size),
+                        otgFlashMessage = "พร้อมแฟลช: ${image.first} · ${image.second.size / 1024} KB (sha256 ผ่าน) — เสียบ OTG แล้วกด 'แฟลชลงกล่องผ่าน OTG'"
+                    )
+                }
+            } catch (e: Exception) {
+                otgFlashBin = null
+                _uiState.update { it.copy(otgFlashBusy = false, otgFlashMessage = "โหลดเวอร์ชันจริงไม่สำเร็จ: ${e.message}") }
+            }
+        }
+    }
+
+    /** Write the downloaded real firmware straight to the ESP8266 flash via USB OTG. */
+    fun otgFlashNow() {
+        val bin = otgFlashBin ?: run { showToast("โหลดเฟิร์มแวร์เวอร์ชันจริงก่อน (ปุ่มด้านบน)"); return }
+        if (_uiState.value.otgFlashBusy) return
+        var dev = usbOtgManager.deviceByName(otgLastDeviceName ?: "")
+        if (dev == null) {
+            usbOtgManager.refresh()
+            dev = usbOtgManager.deviceByName(otgLastDeviceName ?: "")
+        }
+        if (dev == null) {
+            showToast("เสียบสาย OTG แล้วกด 'ตรวจกล่องผ่าน OTG' ก่อน เพื่อเลือกอุปกรณ์ USB")
+            return
+        }
+        if (!usbOtgManager.hasPermissionFor(dev)) {
+            usbOtgManager.requestPermissionFor(dev)
+            showToast("รอสิทธิ์ USB… อนุญาตแล้วกดแฟลชอีกครั้ง")
+            return
+        }
+        _uiState.update {
+            it.copy(
+                otgFlashBusy = true,
+                otgFlashPct = 0,
+                otgBox = null,
+                otgMessage = "กล่องถูกรีเซ็ตเข้าโหมด bootloader แล้ว (หน้าต่าง OTG ไม่จำเป็น)",
+                otgFlashMessage = "กำลังรีเซ็ตกล่องเข้าโหมด bootloader…"
+            )
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    EspOtgFlasher(ctx, dev).use { f ->
+                        f.enterBootloader()
+                        f.flash(0x0, bin) { p ->
+                            _uiState.update { it.copy(otgFlashPct = p, otgFlashMessage = "กำลังเขียนแฟลช $p%…") }
+                        }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        otgFlashBusy = false,
+                        otgFlashPct = 100,
+                        otgFlashMessage = "แฟลชสำเร็จ — กล่องรีบูตเข้าเฟิร์มแวร์ใหม่แล้ว เสียบ OTG ค้างไว้และกด 'ตรวจกล่องผ่าน OTG' เพื่อดูเวอร์ชันใหม่"
+                    )
+                }
+                showToast("แฟลช ESP ผ่าน OTG สำเร็จ")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(otgFlashBusy = false, otgFlashMessage = "แฟลชไม่สำเร็จ: ${e.message}") }
+            }
+        }
+    }
+
+    private suspend fun downloadBytes(url: String, onPct: (Int) -> Unit): ByteArray = withContext(Dispatchers.IO) {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 10_000
+        c.readTimeout = 30_000
+        c.instanceFollowRedirects = true
+        try {
+            if (c.responseCode != 200) throw IOException("ดาวน์โหลด HTTP ${c.responseCode}")
+            val total = c.contentLengthLong
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var got = 0L
+            c.inputStream.use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    got += n
+                    if (total > 0) onPct((got * 100 / total).toInt())
+                }
+            }
+            out.toByteArray()
+        } finally {
+            c.disconnect()
         }
     }
 

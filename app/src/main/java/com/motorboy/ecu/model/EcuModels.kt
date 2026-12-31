@@ -252,6 +252,12 @@ data class OtgNetwork(
     val auth: Boolean
 )
 
+/** A real firmware image downloaded from the OTA manifest, ready to be written over OTG. */
+data class OtgFlashImage(
+    val version: String,
+    val sizeBytes: Int
+)
+
 sealed class HotspotStatus {
     data object Off : HotspotStatus()
     data object Starting : HotspotStatus()

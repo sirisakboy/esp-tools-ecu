@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -64,6 +65,8 @@ fun DeviceScreen(
     onOtgProvision: (mode: String, staSsid: String, staPass: String, token: String) -> Unit,
     onOtgFactoryReset: (token: String) -> Unit,
     onOtgExit: () -> Unit,
+    onOtgDownloadFirmware: () -> Unit,
+    onOtgFlash: () -> Unit,
     onClearCredentials: () -> Unit,
     onSaveOtaUrl: (String) -> Unit,
     onCheckOta: () -> Unit,
@@ -462,6 +465,59 @@ fun DeviceScreen(
             onRequestUsbOtgPermission = onRequestUsbOtgPermission,
             onRefreshUsbOtg = onRefreshUsbOtg
         )
+
+        // 2E. Direct ESP flash over OTG (ESP8266 ROM bootloader — works on a blank/broken box too)
+        MbCard {
+            Text(
+                text = "แฟลช ESP ผ่าน OTG (ตรง)",
+                color = MbColors.Text,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(text = state.otgFlashMessage, color = MbColors.Dim, fontSize = 13.sp)
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOtgDownloadFirmware,
+                enabled = !state.otgFlashBusy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("otg_download_fw_button")
+            ) {
+                Text("โหลดเวอร์ชันจริงจาก GitHub")
+            }
+            state.otgFlashImage?.let { img ->
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "${img.version} · ${img.sizeBytes / 1024} KB · sha256 ✓",
+                    color = MbColors.Cyan,
+                    fontSize = 12.sp,
+                    fontFamily = JetBrainsMonoFamily
+                )
+            }
+            if (state.otgFlashBusy) {
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { state.otgFlashPct / 100f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = onOtgFlash,
+                enabled = !state.otgFlashBusy && state.otgFlashImage != null,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MbColors.Violet),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("otg_flash_button")
+            ) {
+                Text(if (state.otgFlashBusy) "กำลังแฟลช ${state.otgFlashPct}%" else "แฟลชลงกล่องผ่าน OTG")
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "บอร์ดถูกรีเซ็ตเข้าโหมดแฟลชอัตโนมัติผ่านสาย (DTR/RTS) — ไม่ต้องกดปุ่ม FLASH บนบอร์ด ใช้กับกล่องที่ยังไม่ตั้งค่าหรือไม่ตอบสนองก็ได้",
+                color = MbColors.Dim,
+                fontSize = 11.sp
+            )
+        }
 
         // 3. Dual-OTA Updater Card
         MbCard {

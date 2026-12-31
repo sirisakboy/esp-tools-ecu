@@ -219,6 +219,8 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onOtgFactoryReset = { tok -> viewModel.otgFactoryReset(tok) },
                                     onOtgExit = { viewModel.otgExit() },
+                                    onOtgDownloadFirmware = { viewModel.otgDownloadRealFirmware() },
+                                    onOtgFlash = { viewModel.otgFlashNow() },
                                     onClearCredentials = { viewModel.clearCredentials() },
                                     onSaveOtaUrl = { url -> viewModel.saveOtaManifestUrl(url) },
                                     onCheckOta = { viewModel.checkOta() },
