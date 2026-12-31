@@ -52,3 +52,11 @@
 - **ประวัติ git:** ไม่ลบไฟล์เฟิร์มแวร์เก่าออกจากประวัติ ใช้กฎ 5 เวอร์ชันกับไฟล์ที่เพิ่มใหม่เท่านั้น
 - **ฐานข้อมูลโปรไฟล์และไฟล์ dump:** ดู `profiles/README.md` ชื่อไฟล์ dump เป็น `read0_<ECU>_<ECM ID>_<CS>.bin` (read0 = ก่อนซ่อม, read1 = หลังซ่อม) แอปตั้งชื่อให้อัตโนมัติ
 - **ชื่อรุ่นรถ:** แอปแสดงชื่อรุ่นและปีจาก `profiles/ecu_profiles.json` ไม่ได้ใส่ชื่อรุ่นในชื่อไฟล์
+
+## ก่อนรวม PR เข้า main (checklist)
+
+- [ ] `ecu_src/Android_App_Kotlin/gradle.properties` → `MB_OTA_URL` กลับไปชี้ `main` (ตอนนี้ชี้ branch ทดสอบ เพื่อให้ทดสอบ `demo-0.1.8` ได้)
+- [ ] `firmware/demo/manifest.json` บน `main` มีเวอร์ชันที่ตั้งใจปล่อย และ `releases.json` ตรงกับ `releases/`
+- [ ] `gen/embed.py` รันแล้ว และ `cmp` ไฟล์ `assets/ecu_profiles.json` กับ `profiles/ecu_profiles.json` ตรงกัน
+- [ ] ทดสอบมือถือจริงกับ APK ของ CI และกับ `demo-0.1.8` ผ่านแล้ว
+- [ ] CI ทุก job ผ่านบน commit ที่จะรวม
