@@ -1,11 +1,11 @@
 {
-  "version": "demo-0.2.0",
+  "version": "demo-0.3.0",
   "firmware": {
     "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/main/firmware/demo/firmware.bin",
-    "sha256": "4d530a20d21a8482d0cf531402880b5a82330aea422ab3cfaad4fd93138db25b"
+    "sha256": "8dba46d15f25b0a750c961aad9e4b6e39f4700db253c67e15334c11de818aec7"
   },
   "filesystem": {
     "url": "https://raw.githubusercontent.com/sirisakboy/esp-tools-ecu/main/firmware/demo/littlefs.bin",
-    "sha256": "bbfdd58fd7241e53998a9251b210a812fb0e3ac5c39d62894047e40e75172714"
+    "sha256": "0b1cd4fa225fd89b426425b26313bdf0ea0b24a8b1622a0811bf514dce580363"
   }
 }
